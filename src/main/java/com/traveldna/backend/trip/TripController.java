@@ -1,0 +1,45 @@
+package com.traveldna.backend.trip;
+
+import java.util.List;
+import java.util.UUID;
+
+import jakarta.validation.Valid;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.server.ResponseStatusException;
+import org.springframework.web.servlet.support.ServletUriComponentsBuilder;
+
+@RestController
+@RequestMapping("/api/trips")
+class TripController {
+    private final TripService service;
+
+    TripController(TripService service) {
+        this.service = service;
+    }
+
+    @PostMapping
+    ResponseEntity<TripResponse> create(@Valid @RequestBody CreateTripRequest request) {
+        var trip = service.create(request);
+        var location = ServletUriComponentsBuilder.fromCurrentRequest()
+                .path("/{id}").buildAndExpand(trip.id()).toUri();
+        return ResponseEntity.created(location).body(trip);
+    }
+
+    @GetMapping
+    List<TripResponse> findAll() {
+        return service.findAll();
+    }
+
+    @GetMapping("/{id}")
+    TripResponse findById(@PathVariable UUID id) {
+        return service.findById(id).orElseThrow(
+                () -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Trip not found"));
+    }
+}
