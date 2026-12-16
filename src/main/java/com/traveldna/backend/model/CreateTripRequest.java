@@ -1,4 +1,4 @@
-package com.traveldna.backend.trip;
+package com.traveldna.backend.model;
 
 import java.time.LocalDate;
 

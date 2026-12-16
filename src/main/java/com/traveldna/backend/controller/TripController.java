@@ -1,4 +1,8 @@
-package com.traveldna.backend.trip;
+package com.traveldna.backend.controller;
+
+import com.traveldna.backend.model.TripResponse;
+import com.traveldna.backend.model.CreateTripRequest;
+import com.traveldna.backend.service.TripService;
 
 import java.util.List;
 import java.util.UUID;
@@ -17,7 +21,7 @@ import org.springframework.web.servlet.support.ServletUriComponentsBuilder;
 
 @RestController
 @RequestMapping("/api/trips")
-class TripController {
+public class TripController {
     private final TripService service;
 
     TripController(TripService service) {

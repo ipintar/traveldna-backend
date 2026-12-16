@@ -17,7 +17,7 @@ Complete only the requested task. Do not expand scope, start the next feature, o
 
 ## Architecture and code
 
-Apply KISS, YAGNI, and DRY where useful. Organize code by feature, share Kotlin and Compose code where practical, and minimize platform-specific code. Separate responsibilities without unnecessary abstractions. The future backend will be a modular monolith.
+Apply KISS, YAGNI, and DRY where useful. Organize backend code by layer: controller, service, repository, entity, and model (API requests and responses). Add other packages only when they have a concrete responsibility; do not create empty packages. Separate responsibilities without unnecessary abstractions. The future backend will be a modular monolith.
 
 Do not introduce microservices, Kubernetes, event sourcing, CQRS, complex DDD, unnecessary Clean Architecture layers, premature optimization, generic base classes, or a DI framework without a real need. Avoid unrelated refactoring. Explain proposed changes to the agreed architecture or stack and obtain approval.
 

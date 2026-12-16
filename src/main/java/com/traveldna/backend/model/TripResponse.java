@@ -1,10 +1,12 @@
-package com.traveldna.backend.trip;
+package com.traveldna.backend.model;
+
+import com.traveldna.backend.entity.Trip;
 
 import java.time.LocalDate;
 import java.util.UUID;
 
 public record TripResponse(UUID id, String name, LocalDate startDate, LocalDate endDate) {
-    static TripResponse from(Trip trip) {
+    public static TripResponse from(Trip trip) {
         return new TripResponse(trip.getId(), trip.getName(), trip.getStartDate(), trip.getEndDate());
     }
 }

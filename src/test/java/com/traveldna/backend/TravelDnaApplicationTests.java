@@ -36,6 +36,7 @@ class TravelDnaApplicationTests {
 
     @BeforeEach
     void clearTrips() {
+        jdbc.update("delete from traveldna.activities");
         jdbc.update("delete from traveldna.trips");
     }
 
@@ -136,7 +137,7 @@ class TravelDnaApplicationTests {
         assertThat(jdbc.queryForObject(
                 "select count(*) from information_schema.schemata where schema_name = 'traveldna'",
                 Integer.class)).isEqualTo(1);
-        assertThat(flyway.info().current().getVersion().getVersion()).isEqualTo("2");
+        assertThat(flyway.info().current().getVersion().getVersion()).isEqualTo("3");
         assertThat(flyway.info().pending()).isEmpty();
         assertThat(flyway.migrate().migrationsExecuted).isZero();
     }
@@ -152,5 +153,111 @@ class TravelDnaApplicationTests {
             assertThat(response.statusCode()).isEqualTo(200);
             assertThat(response.body()).contains("\"status\":\"UP\"").doesNotContain("components");
         }
+    }
+
+    private UUID activityTrip() throws Exception {
+        var response = request("POST", "/api/trips", """
+                {"name":"Activity trip","startDate":"2027-05-14","endDate":"2027-05-16"}
+                """);
+        assertThat(response.statusCode()).isEqualTo(201);
+        return UUID.fromString(response.headers().firstValue("Location").orElseThrow().replaceAll(".*/", ""));
+    }
+
+    private String activityJson(String date, String name, String time, String notes) {
+        return "{\"date\":\"%s\",\"name\":\"%s\",\"startTime\":\"%s\",\"notes\":\"%s\"}"
+                .formatted(date, name, time, notes);
+    }
+
+    @Test
+    void createsActivitiesAndFiltersByTripAndDay() throws Exception {
+        var id = activityTrip();
+        var other = activityTrip();
+        var path = "/api/trips/" + id + "/activities";
+        var created = request("POST", path, activityJson("2027-05-14", "  Colosseum  ", "09:00", "  Tickets booked  "));
+        assertThat(created.statusCode()).isEqualTo(201);
+        assertThat(created.body()).contains("\"name\":\"Colosseum\"", "\"startTime\":\"09:00\"", "\"notes\":\"Tickets booked\"");
+        assertThat(jdbc.queryForObject("select count(*) from traveldna.activities where trip_id = ?", Integer.class, id)).isEqualTo(1);
+        assertThat(request("GET", path + "?date=2027-05-14", null).body()).contains("Colosseum", "\"hasNext\":false");
+        assertThat(request("GET", path + "?date=2027-05-15", null).body()).contains("\"items\":[]");
+        assertThat(request("GET", "/api/trips/" + other + "/activities?date=2027-05-14", null).body()).contains("\"items\":[]");
+    }
+
+    @Test
+    void ordersAndPaginatesActivitiesWithStableTimeTies() throws Exception {
+        var path = "/api/trips/" + activityTrip() + "/activities";
+        for (var time : new String[]{"23:59", "00:00", "09:00", "09:00"}) {
+            assertThat(request("POST", path, activityJson("2027-05-14", time, time, "")).statusCode()).isEqualTo(201);
+        }
+        var first = request("GET", path + "?date=2027-05-14&page=0&size=2", null);
+        assertThat(first.statusCode()).isEqualTo(200);
+        assertThat(first.body()).contains("\"hasNext\":true", "\"page\":0", "\"size\":2");
+        assertThat(first.body().indexOf("00:00")).isLessThan(first.body().indexOf("09:00"));
+        var second = request("GET", path + "?date=2027-05-14&page=1&size=2", null);
+        assertThat(second.body()).contains("\"hasNext\":false", "23:59", "09:00");
+        var all = request("GET", path + "?date=2027-05-14&size=100", null).body();
+        var ids = java.util.regex.Pattern.compile("\"id\":\"([^\"]+)\"").matcher(all)
+                .results().map(match -> match.group(1)).toList();
+        var tied = jdbc.queryForList("select id::text from traveldna.activities where start_time = '09:00' order by id", String.class);
+        assertThat(ids.subList(1, 3)).containsExactlyElementsOf(tied);
+        assertThat(request("GET", path + "?date=2027-05-14&page=2&size=2", null).body()).contains("\"items\":[]", "\"hasNext\":false");
+    }
+
+    @Test
+    void rejectsInvalidActivityFieldsWithoutSaving() throws Exception {
+        var path = "/api/trips/" + activityTrip() + "/activities";
+        var valid = activityJson("2027-05-14", "Museum", "09:00", "");
+        var invalid = java.util.List.of("{}", "null", "{",
+                valid.replace("Museum", " "), valid.replace("Museum", "x".repeat(121)),
+                valid.replace("09:00", "24:00"), valid.replace("09:00", "9:00"),
+                valid.replace("09:00", "09:00:30"), valid.replace("09:00", "12:60"),
+                valid.replace("2027-05-14", "2027-05-13"), valid.replace("2027-05-14", "2027-05-17"),
+                valid.replace("2027-05-14", "invalid"),
+                activityJson("2027-05-14", "Museum", "09:00", "x".repeat(1001)));
+        for (var body : invalid) {
+            var response = request("POST", path, body);
+            assertThat(response.statusCode()).as(body).isEqualTo(400);
+            assertThat(response.headers().firstValue("Content-Type").orElseThrow()).startsWith("application/problem+json");
+        }
+        assertThat(jdbc.queryForObject("select count(*) from traveldna.activities", Integer.class)).isZero();
+    }
+
+    @Test
+    void validatesActivityQueriesAndMissingTrips() throws Exception {
+        var path = "/api/trips/" + activityTrip() + "/activities";
+        for (var query : new String[]{"", "?date=invalid", "?date=2027-05-13", "?date=2027-05-17",
+                "?date=2027-05-14&page=-1", "?date=2027-05-14&size=0", "?date=2027-05-14&size=101",
+                "?date=2027-05-14&page=2147483647"}) {
+            assertThat(request("GET", path + query, null).statusCode()).as(query).isEqualTo(400);
+        }
+        var missing = "/api/trips/" + UUID.randomUUID() + "/activities";
+        assertThat(request("GET", missing + "?date=2027-05-14", null).statusCode()).isEqualTo(404);
+        assertThat(request("POST", missing, activityJson("2027-05-14", "Museum", "09:00", "")).statusCode()).isEqualTo(404);
+        assertThat(request("GET", "/api/trips/not-a-uuid/activities?date=2027-05-14", null).statusCode()).isEqualTo(400);
+    }
+
+    @Test
+    void acceptsBoundariesAndDatabaseProtectsActivityIntegrity() throws Exception {
+        var id = activityTrip();
+        var path = "/api/trips/" + id + "/activities";
+        assertThat(request("POST", path, activityJson("2027-05-14", "x".repeat(120), "00:00", "x".repeat(1000))).statusCode()).isEqualTo(201);
+        assertThat(request("POST", path, activityJson("2027-05-16", "Last day", "23:59", "   ")).body()).contains("\"notes\":null");
+        var sql = "insert into traveldna.activities(id, trip_id, activity_date, name, start_time) values (?, ?, '2027-05-14', ?, ?::time)";
+        assertThatThrownBy(() -> jdbc.update(sql, UUID.randomUUID(), UUID.randomUUID(), "Museum", "09:00"))
+                .isInstanceOf(DataIntegrityViolationException.class);
+        assertThatThrownBy(() -> jdbc.update(sql, UUID.randomUUID(), id, " ", "09:00"))
+                .isInstanceOf(DataIntegrityViolationException.class);
+        assertThatThrownBy(() -> jdbc.update(sql, UUID.randomUUID(), id, "Museum", "09:00:30"))
+                .isInstanceOf(DataIntegrityViolationException.class);
+    }
+
+    @Test
+    void acceptsActivitiesForASingleDayTripOnlyOnThatDate() throws Exception {
+        var trip = request("POST", "/api/trips", """
+                {"name":"One day","startDate":"2028-02-29","endDate":"2028-02-29"}
+                """);
+        var path = URI.create(trip.headers().firstValue("Location").orElseThrow()).getPath() + "/activities";
+        assertThat(request("POST", path, activityJson("2028-02-29", "Museum", "09:00", "")).statusCode()).isEqualTo(201);
+        assertThat(request("GET", path + "?date=2028-02-29", null).body()).contains("Museum");
+        assertThat(request("POST", path, activityJson("2028-03-01", "Outside", "09:00", "")).statusCode()).isEqualTo(400);
     }
 }

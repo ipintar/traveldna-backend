@@ -18,6 +18,8 @@ Maven 3.9.16 is used because the installed IntelliJ IDEA 2025.3.3 importer fails
 
 ## Local development
 
+Backend Java code is grouped by layer under `com.traveldna.backend`: `controller` for REST endpoints, `service` for use cases and transactions, `repository` for persistence queries, `entity` for JPA entities, and `model` for API requests and responses. Additional packages are introduced only when needed.
+
 Install JDK 25 and Docker Desktop with the Linux engine running. Open pom.xml in IntelliJ, choose Temurin 25 for Project SDK, Module SDK, Maven importer/runner, and the application run configuration. Use the Maven Wrapper. Set the working directory to this repository root.
 
 An ignored .env file is already copied from the original local project. On a fresh checkout, copy .env.example to .env and set a unique DB_PASSWORD. Do not commit .env. Spring imports it as properties relative to the working directory; Docker Compose reads the same file. Environment variables take precedence.
@@ -38,7 +40,7 @@ The Compose project name remains traveldna, reusing the existing traveldna_postg
 
 ## Database and API
 
-Flyway owns schema changes; Hibernate uses ddl-auto=validate and open-in-view=false. Migration V1 creates schema traveldna; V2 creates traveldna.trips. Flyway history is explicitly stored in public.flyway_schema_history to keep repeated starts reliable. In pgAdmin connect to localhost:5433 as traveldna using the .env password, then inspect Schemas > traveldna > Tables > trips.
+Flyway owns schema changes; Hibernate uses ddl-auto=validate and open-in-view=false. Migration V1 creates schema traveldna; V2 creates traveldna.trips; V3 adds activities and the trip/day/time index without changing existing trips. Flyway history is explicitly stored in public.flyway_schema_history to keep repeated starts reliable. In pgAdmin connect to localhost:5433 as traveldna using the .env password, then inspect Schemas > traveldna > Tables.
 
 | Method | Path | Behavior |
 | --- | --- | --- |
@@ -46,6 +48,8 @@ Flyway owns schema changes; Hibernate uses ddl-auto=validate and open-in-view=fa
 | POST | /api/trips | 201 with a trip and Location header |
 | GET | /api/trips | 200 array, sorted by startDate, name, UUID; empty array when no trips |
 | GET | /api/trips/{id} | 200 for a trip, 404 if missing; invalid UUID returns 400 |
+| POST | /api/trips/{id}/activities | 201 with the persisted activity; 400 for invalid input, 404 for a missing trip |
+| GET | /api/trips/{id}/activities?date=YYYY-MM-DD&page=0&size=50 | 200 with a bounded page of the selected day's activities; 404 for a missing trip |
 
 ```json
 {
@@ -55,7 +59,24 @@ Flyway owns schema changes; Hibernate uses ddl-auto=validate and open-in-view=fa
 }
 ```
 
-Responses add a generated UUID id. Names are stripped and must contain 1–120 characters. Dates are required ISO calendar dates and endDate must not precede startDate. Same-day and past trips are allowed. Database constraints also reject nulls, blank names, and reversed dates. Validation/malformed input returns 400 with application/problem+json. No authentication, ownership, edit/delete, or pagination is implemented. The server is configured for local development.
+Responses add a generated UUID id. Names are stripped and must contain 1–120 characters. Dates are required ISO calendar dates and endDate must not precede startDate. Same-day and past trips are allowed. Database constraints also reject nulls, blank names, and reversed dates. Validation/malformed input returns 400 with application/problem+json. No authentication, ownership, edit/delete, or trip-list pagination is implemented. The server is configured for local development.
+
+### Activities
+
+Create an activity using the selected date and a local, minute-precision clock time. Times are not instants and are not converted between timezones:
+
+```json
+{
+  "date": "2027-01-15",
+  "name": "Museum visit",
+  "startTime": "09:00",
+  "notes": "Tickets booked"
+}
+```
+
+The date must be within the trip, inclusive. The trimmed name must have 1–120 characters; startTime must be HH:mm from 00:00 to 23:59. Optional plain-text notes are trimmed, limited to 1,000 characters, and normalized to null when blank. Responses add id and retain the same date/name/startTime/notes fields. Multiple activities may share a time.
+
+The day query sorts by startTime, then UUID. The response is `{ "items": [], "page": 0, "size": 50, "hasNext": false }` for a valid empty day. Page is zero-based, size defaults to 50 and must be 1–100, and overflowing offsets are rejected. A Slice query fetches one extra row instead of calculating a total count. Missing trips return 404; malformed queries and dates outside the trip return 400. Refresh the first page after changes; offset pages do not promise a live snapshot across concurrent inserts. POST is not idempotent and must not be automatically retried after an ambiguous response.
 
 ## Verification
 
@@ -63,7 +84,7 @@ Responses add a generated UUID id. Names are stripped and must contain 1–120 c
 .\mvnw.cmd verify
 ```
 
-Docker must be running. Testcontainers creates an isolated PostgreSQL database on a random port and removes it afterward; development data is never cleared by the tests. The 16 tests cover persistence, migrations and reruns, HTTP create/read/list, input validation, status codes, database constraints, and health. The original source was built successfully with JDK 25, and migrations V1/V2 were verified on the existing local database. See the migration summary supplied with the repository split for checks rerun from this standalone path.
+Docker must be running. Testcontainers creates an isolated PostgreSQL database on a random port and removes it afterward; development data is never cleared by the tests. The 22 tests cover trip/activity persistence, migrations and reruns, HTTP create/read/list, input validation, status codes, database constraints, stable activity ordering, pagination, single-day boundaries, and health. Tests passed with JDK 25. Migration V3 was also applied when the local backend was restarted; existing trip reads remained available.
 
 Mockito may emit a dynamic-agent warning on JDK 25; tests still run. Stop an application launched with java -jar before rebuilding the same JAR on Windows to avoid its file lock. No CI/CD or production deployment is configured.
 

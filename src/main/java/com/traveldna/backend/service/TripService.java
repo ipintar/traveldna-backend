@@ -1,4 +1,9 @@
-package com.traveldna.backend.trip;
+package com.traveldna.backend.service;
+
+import com.traveldna.backend.entity.Trip;
+import com.traveldna.backend.repository.TripRepository;
+import com.traveldna.backend.model.TripResponse;
+import com.traveldna.backend.model.CreateTripRequest;
 
 import java.util.List;
 import java.util.Optional;
@@ -10,7 +15,7 @@ import org.springframework.transaction.annotation.Transactional;
 
 @Service
 @Transactional(readOnly = true)
-class TripService {
+public class TripService {
     private final TripRepository repository;
 
     TripService(TripRepository repository) {

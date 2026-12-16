@@ -1,4 +1,4 @@
-package com.traveldna.backend.trip;
+package com.traveldna.backend.entity;
 
 import java.time.LocalDate;
 import java.util.UUID;
@@ -28,7 +28,7 @@ public class Trip {
 
     protected Trip() {}
 
-    Trip(String name, LocalDate startDate, LocalDate endDate) {
+    public Trip(String name, LocalDate startDate, LocalDate endDate) {
         this.name = name;
         this.startDate = startDate;
         this.endDate = endDate;
