@@ -234,7 +234,6 @@ class TravelDnaApplicationTests {
     void validatesActivityQueriesAndMissingTrips() throws Exception {
         var path = "/api/trips/" + activityTrip() + "/activities";
         for (var query : new String[]{"", "?date=invalid", "?date=2027-05-13", "?date=2027-05-17",
-                "?date=2027-05-14&page=-1", "?date=2027-05-14&size=0", "?date=2027-05-14&size=101",
                 "?date=2027-05-14&page=2147483647"}) {
             assertThat(request("GET", path + query, null).statusCode()).as(query).isEqualTo(400);
         }
@@ -242,6 +241,19 @@ class TravelDnaApplicationTests {
         assertThat(request("GET", missing + "?date=2027-05-14", null).statusCode()).isEqualTo(404);
         assertThat(request("POST", missing, activityJson("2027-05-14", "Museum", "09:00", "")).statusCode()).isEqualTo(404);
         assertThat(request("GET", "/api/trips/not-a-uuid/activities?date=2027-05-14", null).statusCode()).isEqualTo(400);
+    }
+
+    @Test
+    void resolvesPageableDefaultsAndCapsSizeWhileKeepingTimelineSort() throws Exception {
+        var path = "/api/trips/" + activityTrip() + "/activities?date=2027-05-14";
+        assertThat(request("GET", path + "&page=-1&size=0", null).body()).contains("\"page\":0", "\"size\":50");
+        assertThat(request("GET", path + "&size=101", null).body()).contains("\"size\":100");
+        var createPath = path.substring(0, path.indexOf('?'));
+        request("POST", createPath, activityJson("2027-05-14", "Later", "18:00", ""));
+        request("POST", createPath, activityJson("2027-05-14", "Earlier", "09:00", ""));
+        var response = request("GET", path + "&sort=startTime,desc", null);
+        assertThat(response.statusCode()).isEqualTo(200);
+        assertThat(response.body().indexOf("Earlier")).isLessThan(response.body().indexOf("Later"));
     }
 
     @Test
@@ -425,6 +437,85 @@ class TravelDnaApplicationTests {
                 select count(*) from traveldna.activities a join traveldna.trips t on a.trip_id = t.id
                 where a.activity_date < t.start_date or a.activity_date > t.end_date
                 """, Integer.class)).isZero();
+    }
+
+    @Test
+    void deletesEmptyTripAndHandlesMissingAndInvalidIds() throws Exception {
+        var id = activityTrip();
+        var response = request("DELETE", "/api/trips/" + id, null);
+        assertThat(response.statusCode()).isEqualTo(204);
+        assertThat(response.body()).isEmpty();
+        assertThat(request("GET", "/api/trips/" + id, null).statusCode()).isEqualTo(404);
+        assertThat(request("GET", "/api/trips", null).body()).isEqualTo("[]");
+        assertThat(request("DELETE", "/api/trips/" + id, null).statusCode()).isEqualTo(404);
+        assertThat(request("DELETE", "/api/trips/" + UUID.randomUUID(), null).statusCode()).isEqualTo(404);
+        assertThat(request("DELETE", "/api/trips/invalid", null).statusCode()).isEqualTo(400);
+    }
+
+    @Test
+    void deletesAllActivitiesAcrossDaysAndPagesButPreservesOtherTrips() throws Exception {
+        var id = activityTrip();
+        var other = activityTrip();
+        var keptActivity = createActivity("/api/trips/" + other + "/activities");
+        jdbc.update("""
+                insert into traveldna.activities(id, trip_id, activity_date, name, start_time)
+                select gen_random_uuid(), ?, date '2027-05-14' + (n % 3), 'Visit ' || n, time '09:00'
+                from generate_series(1, 165) as n
+                """, id);
+        assertThat(request("DELETE", "/api/trips/" + id, null).statusCode()).isEqualTo(204);
+        assertThat(jdbc.queryForObject("select count(*) from traveldna.activities where trip_id = ?", Integer.class, id)).isZero();
+        assertThat(request("GET", "/api/trips/" + other, null).statusCode()).isEqualTo(200);
+        assertThat(request("GET", "/api/trips/" + other + "/activities?date=2027-05-14", null).body()).contains(keptActivity.toString());
+        assertThat(jdbc.queryForObject("select count(*) from traveldna.activities", Integer.class)).isEqualTo(1);
+    }
+
+    @Test
+    void rollsBackTripAndActivityDeletionTogether() throws Exception {
+        var id = activityTrip();
+        var activity = createActivity("/api/trips/" + id + "/activities");
+        new org.springframework.transaction.support.TransactionTemplate(transactionManager).executeWithoutResult(status -> {
+            tripService.delete(id);
+            status.setRollbackOnly();
+        });
+        assertThat(request("GET", "/api/trips/" + id, null).statusCode()).isEqualTo(200);
+        assertThat(jdbc.queryForObject("select count(*) from traveldna.activities where id = ?", Integer.class, activity)).isEqualTo(1);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"delete-first-create", "delete-first-activity", "delete-first-trip", "delete-first-delete",
+            "write-first-create", "write-first-activity", "write-first-trip"})
+    void serializesTripDeletionWithConcurrentWrites(String scenario) throws Exception {
+        var id = activityTrip();
+        var path = "/api/trips/" + id;
+        var activityId = createActivity(path + "/activities");
+        var day = java.time.LocalDate.parse("2027-05-14");
+        var tripRequest = new com.traveldna.backend.model.CreateTripRequest("Edited", day, day.plusDays(2));
+        var activityRequest = new com.traveldna.backend.model.CreateActivityRequest(day, "Edited", "12:00", null);
+        try (var executor = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+            var pending = new java.util.concurrent.atomic.AtomicReference<java.util.concurrent.Future<HttpResponse<String>>>();
+            new org.springframework.transaction.support.TransactionTemplate(transactionManager).executeWithoutResult(status -> {
+                if (scenario.startsWith("delete-first")) {
+                    tripService.delete(id);
+                    pending.set(executor.submit(() -> {
+                        if (scenario.endsWith("create")) return request("POST", path + "/activities", activityJson("2027-05-14", "New", "12:00", ""));
+                        if (scenario.endsWith("activity")) return request("PUT", path + "/activities/" + activityId, activityJson("2027-05-14", "Edited", "12:00", ""));
+                        if (scenario.endsWith("trip")) return request("PUT", path, tripJson("Edited", "2027-05-14", "2027-05-16"));
+                        return request("DELETE", path, null);
+                    }));
+                } else {
+                    if (scenario.endsWith("create")) activityService.create(id, activityRequest);
+                    else if (scenario.endsWith("activity")) activityService.update(id, activityId, activityRequest);
+                    else tripService.update(id, tripRequest);
+                    pending.set(executor.submit(() -> request("DELETE", path, null)));
+                }
+                awaitTripLockWait();
+                assertThat(pending.get().isDone()).isFalse();
+            });
+            assertThat(pending.get().get(10, java.util.concurrent.TimeUnit.SECONDS).statusCode())
+                    .isEqualTo(scenario.startsWith("delete-first") ? 404 : 204);
+        }
+        assertThat(jdbc.queryForObject("select count(*) from traveldna.trips", Integer.class)).isZero();
+        assertThat(jdbc.queryForObject("select count(*) from traveldna.activities", Integer.class)).isZero();
     }
 
     private void awaitTripLockWait() {

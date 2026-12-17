@@ -14,6 +14,7 @@ import java.time.LocalTime;
 import java.util.UUID;
 
 import org.springframework.data.domain.PageRequest;
+import org.springframework.data.domain.Pageable;
 import org.springframework.data.domain.Sort;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
@@ -52,14 +53,15 @@ public class ActivityService {
                 () -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Activity not found"));
     }
 
-    public ActivityPage findDay(UUID tripId, LocalDate date, int page, int size) {
-        if (page < 0 || size < 1 || size > 100 || (long) page * size > Integer.MAX_VALUE) {
-            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Invalid activity pagination");
+    public ActivityPage findDay(UUID tripId, LocalDate date, Pageable pageable) {
+        if (pageable.getOffset() > Integer.MAX_VALUE) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Activity page offset is too large");
         }
         requireTripDay(tripId, date, false);
         var slice = activities.findByTripIdAndDate(tripId, date,
-                PageRequest.of(page, size, Sort.by("startTime", "id")));
-        return new ActivityPage(slice.stream().map(ActivityResponse::from).toList(), page, size, slice.hasNext());
+                PageRequest.of(pageable.getPageNumber(), pageable.getPageSize(), Sort.by("startTime", "id")));
+        return new ActivityPage(slice.stream().map(ActivityResponse::from).toList(),
+                slice.getNumber(), slice.getSize(), slice.hasNext());
     }
 
     private void requireTripDay(UUID tripId, LocalDate date, boolean lockForWrite) {

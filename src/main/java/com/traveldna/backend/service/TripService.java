@@ -51,6 +51,14 @@ public class TripService {
                 .toList();
     }
 
+    @Transactional
+    public void delete(UUID id) {
+        var trip = repository.findForUpdate(id).orElseThrow(
+                () -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Trip not found"));
+        activities.deleteAllForTrip(id);
+        repository.delete(trip);
+    }
+
     public Optional<TripResponse> findById(UUID id) {
         return repository.findById(id).map(TripResponse::from);
     }

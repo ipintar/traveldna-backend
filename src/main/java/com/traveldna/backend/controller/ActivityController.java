@@ -11,6 +11,8 @@ import java.time.LocalDate;
 import java.util.UUID;
 
 import jakarta.validation.Valid;
+import org.springframework.data.domain.Pageable;
+import org.springframework.data.web.PageableDefault;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -48,7 +50,7 @@ public class ActivityController {
 
     @GetMapping
     ActivityPage findDay(@PathVariable UUID tripId, @RequestParam LocalDate date,
-            @RequestParam(defaultValue = "0") int page, @RequestParam(defaultValue = "50") int size) {
-        return service.findDay(tripId, date, page, size);
+            @PageableDefault(size = 50) Pageable pageable) {
+        return service.findDay(tripId, date, pageable);
     }
 }
