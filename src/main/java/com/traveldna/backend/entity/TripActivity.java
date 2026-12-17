@@ -4,9 +4,12 @@ import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.LocalTime;
 import java.util.UUID;
+import com.traveldna.backend.model.ActivityCategory;
 
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
+import jakarta.persistence.Enumerated;
+import jakarta.persistence.EnumType;
 import jakarta.persistence.GeneratedValue;
 import jakarta.persistence.GenerationType;
 import jakarta.persistence.Id;
@@ -39,6 +42,13 @@ public class TripActivity {
     @Column(length = 1000)
     private String notes;
 
+    @Column(name = "duration_minutes")
+    private Integer durationMinutes;
+
+    @Enumerated(EnumType.STRING)
+    @Column(length = 32)
+    private ActivityCategory category;
+
     @Column(name = "place_id", length = 1024)
     private String placeId;
     @Column(name = "place_name", length = 200)
@@ -58,18 +68,24 @@ public class TripActivity {
         this.placeLongitude = longitude;
     }
 
-    public TripActivity(UUID tripId, LocalDate date, String name, LocalTime startTime, String notes) {
+    public TripActivity(UUID tripId, LocalDate date, String name, LocalTime startTime, String notes,
+            Integer durationMinutes, ActivityCategory category) {
         this.tripId = tripId;
         this.date = date;
         this.name = name;
         this.startTime = startTime;
         this.notes = notes;
+        this.durationMinutes = durationMinutes;
+        this.category = category;
     }
 
-    public void update(LocalDate date, String name, LocalTime startTime, String notes) {
+    public void update(LocalDate date, String name, LocalTime startTime, String notes,
+            Integer durationMinutes, ActivityCategory category) {
         this.date = date;
         this.name = name;
         this.startTime = startTime;
         this.notes = notes;
+        this.durationMinutes = durationMinutes;
+        this.category = category;
     }
 }

@@ -146,7 +146,7 @@ class TravelDnaApplicationTests {
         assertThat(jdbc.queryForObject(
                 "select count(*) from information_schema.schemata where schema_name = 'traveldna'",
                 Integer.class)).isEqualTo(1);
-        assertThat(flyway.info().current().getVersion().getVersion()).isEqualTo("4");
+        assertThat(flyway.info().current().getVersion().getVersion()).isEqualTo("5");
         assertThat(flyway.info().pending()).isEmpty();
         assertThat(flyway.migrate().migrationsExecuted).isZero();
     }
@@ -410,7 +410,7 @@ class TravelDnaApplicationTests {
         var activityPath = tripPath + "/activities";
         var activityId = scenario.endsWith("update") ? createActivity(activityPath) : null;
         var day = java.time.LocalDate.parse("2027-05-16");
-        var activityRequest = new com.traveldna.backend.model.CreateActivityRequest(day, "Last day", "09:00", null, null);
+        var activityRequest = new com.traveldna.backend.model.CreateActivityRequest(day, "Last day", "09:00", null, null, null, null);
         var tripRequest = new com.traveldna.backend.model.CreateTripRequest("Shortened",
                 java.time.LocalDate.parse("2027-05-14"), java.time.LocalDate.parse("2027-05-15"));
         try (var executor = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
@@ -490,7 +490,7 @@ class TravelDnaApplicationTests {
         var activityId = createActivity(path + "/activities");
         var day = java.time.LocalDate.parse("2027-05-14");
         var tripRequest = new com.traveldna.backend.model.CreateTripRequest("Edited", day, day.plusDays(2));
-        var activityRequest = new com.traveldna.backend.model.CreateActivityRequest(day, "Edited", "12:00", null, null);
+        var activityRequest = new com.traveldna.backend.model.CreateActivityRequest(day, "Edited", "12:00", null, null, null, null);
         try (var executor = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
             var pending = new java.util.concurrent.atomic.AtomicReference<java.util.concurrent.Future<HttpResponse<String>>>();
             new org.springframework.transaction.support.TransactionTemplate(transactionManager).executeWithoutResult(status -> {
@@ -625,6 +625,87 @@ class TravelDnaApplicationTests {
         assertThat(request("GET", "/api/places/search?query=Co", null).statusCode()).isEqualTo(503);
         assertThat(request("GET", "/api/places/search?query=Rome", null).statusCode()).isEqualTo(503);
         assertThat(request("GET", "/api/trips", null).statusCode()).isEqualTo(200);
+    }
+
+    private String withActivityDetails(String json, String duration, String category) {
+        return json.substring(0, json.length() - 1) + ",\"durationMinutes\":" + duration + ",\"category\":" + category + "}";
+    }
+
+    @Test
+    void persistsEditsMovesAndClearsActivityDurationAndCategoryAlongsideLocation() throws Exception {
+        var path = "/api/trips/" + activityTrip() + "/activities";
+        var body = withLocation(withActivityDetails(activityJson("2027-05-14", "Visit", "23:30", "Tickets"), "90", "\"SIGHTSEEING\""), locationJson());
+        var created = request("POST", path, body);
+        assertThat(created.statusCode()).isEqualTo(201);
+        assertThat(created.body()).contains("\"durationMinutes\":90", "\"category\":\"SIGHTSEEING\"", "Colosseum");
+        var id = UUID.fromString(created.body().split("\"id\":\"")[1].split("\"")[0]);
+        var single = path + "/" + id;
+        assertThat(jdbc.queryForObject("select duration_minutes from traveldna.activities where id = ?", Integer.class, id)).isEqualTo(90);
+        assertThat(jdbc.queryForObject("select category from traveldna.activities where id = ?", String.class, id)).isEqualTo("SIGHTSEEING");
+        assertThat(request("GET", path + "?date=2027-05-14", null).body()).contains("\"durationMinutes\":90", "\"category\":\"SIGHTSEEING\"");
+        var moved = request("PUT", single, body.replace("2027-05-14", "2027-05-16").replace("90,", "120,").replace("SIGHTSEEING", "TRANSPORT"));
+        assertThat(moved.statusCode()).isEqualTo(200);
+        assertThat(moved.body()).contains("\"durationMinutes\":120", "\"category\":\"TRANSPORT\"", "\"date\":\"2027-05-16\"", "Colosseum");
+        assertThat(request("GET", single, null).body()).contains(id.toString(), "\"durationMinutes\":120", "\"category\":\"TRANSPORT\"",
+                "\"date\":\"2027-05-16\"", "Colosseum");
+        assertThat(jdbc.queryForObject("select place_latitude from traveldna.activities where id = ?", java.math.BigDecimal.class, id))
+                .isEqualByComparingTo("41.89021");
+        assertThat(request("GET", path + "?date=2027-05-14", null).body()).doesNotContain(id.toString());
+        var cleared = request("PUT", single, withActivityDetails(activityJson("2027-05-16", "Visit", "23:30", "Tickets"), "null", "null"));
+        assertThat(cleared.statusCode()).isEqualTo(200);
+        assertThat(cleared.body()).contains("\"durationMinutes\":null", "\"category\":null");
+    }
+
+    @Test
+    void acceptsOptionalFieldsAndAllCategoriesWithDurationBoundaries() throws Exception {
+        var path = "/api/trips/" + activityTrip() + "/activities";
+        var legacy = request("POST", path, activityJson("2027-05-14", "Old client", "09:00", ""));
+        assertThat(legacy.statusCode()).isEqualTo(201);
+        assertThat(legacy.body()).contains("\"durationMinutes\":null", "\"category\":null");
+        var id = createActivity(path);
+        for (var category : com.traveldna.backend.model.ActivityCategory.values()) {
+            for (var duration : new String[]{"1", "1440", "null"}) {
+                var response = request("PUT", path + "/" + id,
+                        withActivityDetails(activityJson("2027-05-16", "Plan", "23:59", ""), duration, "\"" + category + "\""));
+                assertThat(response.statusCode()).isEqualTo(200);
+                assertThat(response.body()).contains("\"durationMinutes\":" + duration, "\"category\":\"" + category + "\"");
+            }
+        }
+        var omitted = request("PUT", path + "/" + id, activityJson("2027-05-14", "Cleared", "09:00", ""));
+        assertThat(omitted.statusCode()).isEqualTo(200);
+        assertThat(omitted.body()).contains("\"durationMinutes\":null", "\"category\":null");
+    }
+
+    @Test
+    void invalidDurationOrCategoryCannotCreateOrMutateAnActivity() throws Exception {
+        var path = "/api/trips/" + activityTrip() + "/activities";
+        var id = createActivity(path);
+        var original = request("GET", path + "/" + id, null).body();
+        var base = activityJson("2027-05-14", "Changed", "10:00", "Changed");
+        for (var invalid : new String[]{
+                withActivityDetails(base, "0", "null"), withActivityDetails(base, "-1", "null"),
+                withActivityDetails(base, "1441", "null"), withActivityDetails(base, "1.5", "null"),
+                withActivityDetails(base, "2147483648", "null"), withActivityDetails(base, "\"bad\"", "null"),
+                withActivityDetails(base, "60", "\"UNKNOWN\""), withActivityDetails(base, "60", "\"food_drink\""),
+                withActivityDetails(base, "60", "0"), withActivityDetails(base, "60", "{}")}) {
+            assertThat(request("POST", path, invalid).statusCode()).isEqualTo(400);
+            assertThat(request("PUT", path + "/" + id, invalid).statusCode()).isEqualTo(400);
+            assertThat(request("GET", path + "/" + id, null).body()).isEqualTo(original);
+        }
+        assertThat(jdbc.queryForObject("select count(*) from traveldna.activities", Integer.class)).isEqualTo(1);
+    }
+
+    @Test
+    void databaseRejectsInvalidDurationAndCategoryWithoutRequiringEither() throws Exception {
+        var id = createActivity("/api/trips/" + activityTrip() + "/activities");
+        for (int invalid : new int[]{0, -1, 1441}) {
+            assertThatThrownBy(() -> jdbc.update("update traveldna.activities set duration_minutes = ? where id = ?", invalid, id))
+                    .isInstanceOf(DataIntegrityViolationException.class);
+        }
+        assertThatThrownBy(() -> jdbc.update("update traveldna.activities set category = 'UNKNOWN' where id = ?", id))
+                .isInstanceOf(DataIntegrityViolationException.class);
+        assertThat(jdbc.queryForObject("select duration_minutes from traveldna.activities where id = ?", Integer.class, id)).isNull();
+        assertThat(jdbc.queryForObject("select category from traveldna.activities where id = ?", String.class, id)).isNull();
     }
 
     private void awaitTripLockWait() {
