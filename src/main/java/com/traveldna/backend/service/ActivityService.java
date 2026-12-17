@@ -6,12 +6,15 @@ import com.traveldna.backend.repository.ActivityRepository;
 import com.traveldna.backend.model.ActivityResponse;
 import com.traveldna.backend.model.ActivityPage;
 import com.traveldna.backend.model.CreateActivityRequest;
+import com.traveldna.backend.model.ActivityOverlapRequest;
+import com.traveldna.backend.model.ActivityOverlaps;
 
 import lombok.RequiredArgsConstructor;
 
 import java.time.LocalDate;
 import java.time.LocalTime;
 import java.util.UUID;
+import java.util.List;
 
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
@@ -77,6 +80,19 @@ public class ActivityService {
                 PageRequest.of(pageable.getPageNumber(), pageable.getPageSize(), Sort.by("startTime", "id")));
         return new ActivityPage(slice.stream().map(ActivityResponse::from).toList(),
                 slice.getNumber(), slice.getSize(), slice.hasNext());
+    }
+
+    public ActivityOverlaps findOverlaps(UUID tripId, ActivityOverlapRequest request) {
+        requireTripDay(tripId, request.date(), false);
+        if (request.excludeActivityId() != null && !activities.existsByIdAndTripId(request.excludeActivityId(), tripId)) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Activity not found");
+        }
+        if (request.durationMinutes() == null) return new ActivityOverlaps(List.of(), false);
+        var start = request.date().atTime(LocalTime.parse(request.startTime()));
+        var end = start.plusMinutes(request.durationMinutes());
+        var matches = activities.findOverlaps(tripId, request.date().minusDays(1), end.toLocalDate(),
+                start, end, request.excludeActivityId());
+        return new ActivityOverlaps(matches.stream().limit(5).map(ActivityOverlaps.Item::from).toList(), matches.size() > 5);
     }
 
     private void requireTripDay(UUID tripId, LocalDate date, boolean lockForWrite) {

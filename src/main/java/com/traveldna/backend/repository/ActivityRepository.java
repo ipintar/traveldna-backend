@@ -3,6 +3,8 @@ package com.traveldna.backend.repository;
 import com.traveldna.backend.entity.TripActivity;
 
 import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -22,6 +24,7 @@ public interface ActivityRepository extends JpaRepository<TripActivity, UUID> {
 
     boolean existsByTripIdAndDateBefore(UUID tripId, LocalDate date);
     boolean existsByTripIdAndDateAfter(UUID tripId, LocalDate date);
+    boolean existsByIdAndTripId(UUID id, UUID tripId);
 
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     Optional<TripActivity> findByIdAndTripId(UUID id, UUID tripId);
@@ -29,4 +32,19 @@ public interface ActivityRepository extends JpaRepository<TripActivity, UUID> {
     Optional<TripActivity> findOneByIdAndTripId(UUID id, UUID tripId);
 
     Slice<TripActivity> findByTripIdAndDate(UUID tripId, LocalDate date, Pageable pageable);
+
+    // The date bound uses the existing trip/day index; durations cannot exceed one day.
+    @Query(value = """
+            select a.* from traveldna.activities a
+            where a.trip_id = :tripId and a.activity_date between :firstDate and :lastDate
+              and a.duration_minutes is not null
+              and (cast(:excludeId as uuid) is null or a.id <> cast(:excludeId as uuid))
+              and a.activity_date + a.start_time < :endTime
+              and a.activity_date + a.start_time + a.duration_minutes * interval '1 minute' > :startTime
+            order by a.activity_date, a.start_time, a.id
+            limit 6
+            """, nativeQuery = true)
+    List<TripActivity> findOverlaps(@Param("tripId") UUID tripId, @Param("firstDate") LocalDate firstDate,
+            @Param("lastDate") LocalDate lastDate, @Param("startTime") LocalDateTime startTime,
+            @Param("endTime") LocalDateTime endTime, @Param("excludeId") UUID excludeId);
 }

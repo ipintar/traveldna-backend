@@ -708,6 +708,75 @@ class TravelDnaApplicationTests {
         assertThat(jdbc.queryForObject("select category from traveldna.activities where id = ?", String.class, id)).isNull();
     }
 
+    private String overlapJson(String date, String time, String duration, UUID excluded) {
+        return "{\"date\":\"%s\",\"startTime\":\"%s\",\"durationMinutes\":%s,\"excludeActivityId\":%s}"
+                .formatted(date, time, duration, excluded == null ? "null" : "\"" + excluded + "\"");
+    }
+
+    @Test
+    void overlapCheckUsesHalfOpenIntervalsAndExcludesSelfUnknownDurationAndOtherTrips() throws Exception {
+        var path = "/api/trips/" + activityTrip() + "/activities";
+        var created = request("POST", path, withActivityDetails(activityJson("2027-05-14", "Museum", "09:00", ""), "90", "null"));
+        var id = UUID.fromString(created.body().split("\"id\":\"")[1].split("\"")[0]);
+        request("POST", path, activityJson("2027-05-14", "Unknown duration", "09:45", ""));
+        request("POST", path, withActivityDetails(activityJson("2027-05-14", "Ends at start", "08:00", ""), "60", "null"));
+        request("POST", path, withActivityDetails(activityJson("2027-05-14", "Starts at end", "10:30", ""), "60", "null"));
+        request("POST", "/api/trips/" + activityTrip() + "/activities",
+                withActivityDetails(activityJson("2027-05-14", "Another trip", "09:30", ""), "60", "null"));
+        var result = request("POST", path + "/overlaps", overlapJson("2027-05-14", "09:00", "90", null));
+        assertThat(result.statusCode()).isEqualTo(200);
+        assertThat(result.body()).contains("Museum", "\"hasMore\":false").doesNotContain("Unknown duration", "Ends at start", "Starts at end", "Another trip");
+        assertThat(request("POST", path + "/overlaps", overlapJson("2027-05-14", "09:00", "90", id)).body())
+                .isEqualTo("{\"items\":[],\"hasMore\":false}");
+        assertThat(request("POST", path + "/overlaps", overlapJson("2027-05-14", "09:00", "null", null)).body())
+                .isEqualTo("{\"items\":[],\"hasMore\":false}");
+        // The preview is advisory: saving a known overlap must still succeed.
+        assertThat(request("POST", path, withActivityDetails(activityJson("2027-05-14", "Intentional overlap", "09:30", ""), "30", "null")).statusCode())
+                .isEqualTo(201);
+    }
+
+    @Test
+    void overlapCheckHandlesMidnightAndBoundsResultsAcrossAllActivityPages() throws Exception {
+        var path = "/api/trips/" + activityTrip() + "/activities";
+        request("POST", path, withActivityDetails(activityJson("2027-05-14", "Overnight", "23:30", ""), "90", "null"));
+        request("POST", path, withActivityDetails(activityJson("2027-05-16", "Next day", "00:00", ""), "60", "null"));
+        assertThat(request("POST", path + "/overlaps", overlapJson("2027-05-15", "00:30", "30", null)).body()).contains("Overnight");
+        assertThat(request("POST", path + "/overlaps", overlapJson("2027-05-15", "01:00", "30", null)).body()).doesNotContain("Overnight");
+        assertThat(request("POST", path + "/overlaps", overlapJson("2027-05-15", "23:30", "90", null)).body()).contains("Next day");
+        assertThat(request("POST", path + "/overlaps", overlapJson("2027-05-14", "23:30", "1440", null)).body()).contains("Overnight");
+        // Conflicts must be checked in SQL, including rows beyond the first mobile page.
+        jdbc.update("""
+                insert into traveldna.activities(id, trip_id, activity_date, name, start_time)
+                select gen_random_uuid(), ?::uuid, '2027-05-15', 'No duration ' || n, time '07:00'
+                from generate_series(1, 55) n
+                """, UUID.fromString(path.split("/")[3]));
+        for (int i = 0; i < 7; i++) request("POST", path,
+                withActivityDetails(activityJson("2027-05-15", "Conflict " + i, "09:0" + i, ""), "60", "null"));
+        var result = request("POST", path + "/overlaps", overlapJson("2027-05-15", "09:00", "60", null));
+        var json = tools.jackson.databind.json.JsonMapper.builder().build().readTree(result.body());
+        assertThat(result.statusCode()).isEqualTo(200);
+        assertThat(json.path("items").size()).isEqualTo(5);
+        assertThat(json.path("hasMore").asBoolean()).isTrue();
+        assertThat(result.body()).contains("Conflict 0", "Conflict 4").doesNotContain("Conflict 5", "Conflict 6");
+        assertThat(jdbc.queryForObject("select count(*) from traveldna.activities", Integer.class)).isEqualTo(64);
+    }
+
+    @Test
+    void overlapCheckValidatesInputAndExcludedActivityOwnershipWithoutWriting() throws Exception {
+        var path = "/api/trips/" + activityTrip() + "/activities";
+        var otherId = createActivity("/api/trips/" + activityTrip() + "/activities");
+        for (var body : new String[]{overlapJson("2027-05-13", "09:00", "60", null),
+                overlapJson("2027-05-14", "24:00", "60", null), overlapJson("2027-05-14", "09:00", "0", null),
+                overlapJson("2027-05-14", "09:00", "1441", null), overlapJson("2027-05-14", "09:00", "1.5", null), "{}"}) {
+            assertThat(request("POST", path + "/overlaps", body).statusCode()).isEqualTo(400);
+        }
+        assertThat(request("POST", path + "/overlaps", overlapJson("2027-05-14", "09:00", "60", otherId)).statusCode()).isEqualTo(404);
+        assertThat(request("POST", path + "/overlaps", overlapJson("2027-05-14", "09:00", "60", UUID.randomUUID())).statusCode()).isEqualTo(404);
+        assertThat(request("POST", "/api/trips/" + UUID.randomUUID() + "/activities/overlaps",
+                overlapJson("2027-05-14", "09:00", "60", null)).statusCode()).isEqualTo(404);
+        assertThat(jdbc.queryForObject("select count(*) from traveldna.activities", Integer.class)).isEqualTo(1);
+    }
+
     private void awaitTripLockWait() {
         var deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
         while (System.nanoTime() < deadline) {

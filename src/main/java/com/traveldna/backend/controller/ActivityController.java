@@ -3,6 +3,8 @@ package com.traveldna.backend.controller;
 import com.traveldna.backend.model.CreateActivityRequest;
 import com.traveldna.backend.model.ActivityPage;
 import com.traveldna.backend.model.ActivityResponse;
+import com.traveldna.backend.model.ActivityOverlapRequest;
+import com.traveldna.backend.model.ActivityOverlaps;
 import com.traveldna.backend.service.ActivityService;
 
 import lombok.RequiredArgsConstructor;
@@ -40,6 +42,11 @@ public class ActivityController {
     ActivityResponse update(@PathVariable UUID tripId, @PathVariable UUID activityId,
             @Valid @RequestBody CreateActivityRequest request) {
         return service.update(tripId, activityId, request);
+    }
+
+    @PostMapping("/overlaps")
+    ActivityOverlaps overlaps(@PathVariable UUID tripId, @Valid @RequestBody ActivityOverlapRequest request) {
+        return service.findOverlaps(tripId, request);
     }
 
     @DeleteMapping("/{activityId}")
