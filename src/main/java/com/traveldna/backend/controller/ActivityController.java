@@ -12,6 +12,8 @@ import jakarta.validation.Valid;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PutMapping;
+import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
@@ -29,6 +31,18 @@ public class ActivityController {
     @PostMapping
     ResponseEntity<ActivityResponse> create(@PathVariable UUID tripId, @Valid @RequestBody CreateActivityRequest request) {
         return ResponseEntity.status(HttpStatus.CREATED).body(service.create(tripId, request));
+    }
+
+    @PutMapping("/{activityId}")
+    ActivityResponse update(@PathVariable UUID tripId, @PathVariable UUID activityId,
+            @Valid @RequestBody CreateActivityRequest request) {
+        return service.update(tripId, activityId, request);
+    }
+
+    @DeleteMapping("/{activityId}")
+    ResponseEntity<Void> delete(@PathVariable UUID tripId, @PathVariable UUID activityId) {
+        service.delete(tripId, activityId);
+        return ResponseEntity.noContent().build();
     }
 
     @GetMapping

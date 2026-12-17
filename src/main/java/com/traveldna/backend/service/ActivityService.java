@@ -36,6 +36,24 @@ public class ActivityService {
                 LocalTime.parse(request.startTime()), request.notes())));
     }
 
+    @Transactional
+    public ActivityResponse update(UUID tripId, UUID activityId, CreateActivityRequest request) {
+        requireTripDay(tripId, request.date());
+        var activity = requireActivity(tripId, activityId);
+        activity.update(request.date(), request.name(), LocalTime.parse(request.startTime()), request.notes());
+        return ActivityResponse.from(activity);
+    }
+
+    @Transactional
+    public void delete(UUID tripId, UUID activityId) {
+        activities.delete(requireActivity(tripId, activityId));
+    }
+
+    private TripActivity requireActivity(UUID tripId, UUID activityId) {
+        return activities.findByIdAndTripId(activityId, tripId).orElseThrow(
+                () -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Activity not found"));
+    }
+
     public ActivityPage findDay(UUID tripId, LocalDate date, int page, int size) {
         if (page < 0 || size < 1 || size > 100 || (long) page * size > Integer.MAX_VALUE) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Invalid activity pagination");

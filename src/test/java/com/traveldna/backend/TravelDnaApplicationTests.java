@@ -260,4 +260,70 @@ class TravelDnaApplicationTests {
         assertThat(request("GET", path + "?date=2028-02-29", null).body()).contains("Museum");
         assertThat(request("POST", path, activityJson("2028-03-01", "Outside", "09:00", "")).statusCode()).isEqualTo(400);
     }
+    private UUID createActivity(String path) throws Exception {
+        var response = request("POST", path, activityJson("2027-05-14", "Museum", "09:00", "Original"));
+        assertThat(response.statusCode()).isEqualTo(201);
+        var matcher = java.util.regex.Pattern.compile("\"id\":\"([^\"]+)\"").matcher(response.body());
+        assertThat(matcher.find()).isTrue();
+        return UUID.fromString(matcher.group(1));
+    }
+
+    @Test
+    void updatesActivityInPlaceAndReordersTimeline() throws Exception {
+        var path = "/api/trips/" + activityTrip() + "/activities";
+        var id = createActivity(path);
+        request("POST", path, activityJson("2027-05-14", "Lunch", "13:00", ""));
+        var updated = request("PUT", path + "/" + id,
+                activityJson("2027-05-14", "  Evening museum  ", "18:30", "  Revised  "));
+        assertThat(updated.statusCode()).isEqualTo(200);
+        assertThat(updated.body()).contains(id.toString(), "Evening museum", "18:30", "Revised");
+        var day = request("GET", path + "?date=2027-05-14", null).body();
+        assertThat(day.indexOf("Lunch")).isLessThan(day.indexOf("Evening museum"));
+        assertThat(jdbc.queryForObject("select count(*) from traveldna.activities", Integer.class)).isEqualTo(2);
+        assertThat(jdbc.queryForObject("select name from traveldna.activities where id = ?", String.class, id))
+                .isEqualTo("Evening museum");
+        assertThat(request("PUT", path + "/" + id,
+                activityJson("2027-05-16", "Moved", "00:00", " ")).statusCode()).isEqualTo(200);
+        assertThat(request("GET", path + "?date=2027-05-14", null).body()).doesNotContain(id.toString());
+        assertThat(request("GET", path + "?date=2027-05-16", null).body()).contains(id.toString(), "\"notes\":null");
+    }
+
+    @Test
+    void rejectsInvalidUpdatesAndPreservesStoredActivity() throws Exception {
+        var path = "/api/trips/" + activityTrip() + "/activities";
+        var id = createActivity(path);
+        for (var body : java.util.List.of("{}", "null", "{",
+                activityJson("2027-05-13", "Outside", "09:00", ""),
+                activityJson("2027-05-17", "Outside", "09:00", ""),
+                activityJson("2027-05-14", " ", "09:00", ""),
+                activityJson("2027-05-14", "x".repeat(121), "09:00", ""),
+                activityJson("2027-05-14", "Museum", "24:00", ""),
+                activityJson("2027-05-14", "Museum", "09:00:30", ""),
+                activityJson("2027-05-14", "Museum", "09:00", "x".repeat(1001)))) {
+            assertThat(request("PUT", path + "/" + id, body).statusCode()).as(body).isEqualTo(400);
+        }
+        assertThat(jdbc.queryForObject("select name from traveldna.activities where id = ?", String.class, id))
+                .isEqualTo("Museum");
+    }
+
+    @Test
+    void scopesUpdatesAndDeletesToParentTripAndHandlesMissingActivities() throws Exception {
+        var path = "/api/trips/" + activityTrip() + "/activities";
+        var id = createActivity(path);
+        var other = "/api/trips/" + activityTrip() + "/activities/" + id;
+        var json = activityJson("2027-05-14", "Changed", "10:00", "");
+        for (var target : new String[]{other, path + "/" + UUID.randomUUID(),
+                "/api/trips/" + UUID.randomUUID() + "/activities/" + id}) {
+            assertThat(request("PUT", target, json).statusCode()).isEqualTo(404);
+            assertThat(request("DELETE", target, null).statusCode()).isEqualTo(404);
+        }
+        assertThat(request("PUT", path + "/invalid", json).statusCode()).isEqualTo(400);
+        assertThat(request("DELETE", path + "/invalid", null).statusCode()).isEqualTo(400);
+        assertThat(jdbc.queryForObject("select count(*) from traveldna.activities", Integer.class)).isEqualTo(1);
+        assertThat(request("DELETE", path + "/" + id, null).statusCode()).isEqualTo(204);
+        assertThat(request("GET", path + "?date=2027-05-14", null).body()).contains("\"items\":[]");
+        assertThat(request("DELETE", path + "/" + id, null).statusCode()).isEqualTo(404);
+        assertThat(request("PUT", path + "/" + id, json).statusCode()).isEqualTo(404);
+    }
+
 }

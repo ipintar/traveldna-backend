@@ -43,6 +43,13 @@ public class TripActivity {
         this.notes = notes;
     }
 
+    public void update(LocalDate date, String name, LocalTime startTime, String notes) {
+        this.date = date;
+        this.name = name;
+        this.startTime = startTime;
+        this.notes = notes;
+    }
+
     public UUID getId() { return id; }
     public LocalDate getDate() { return date; }
     public String getName() { return name; }

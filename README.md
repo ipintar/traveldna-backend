@@ -59,7 +59,7 @@ Flyway owns schema changes; Hibernate uses ddl-auto=validate and open-in-view=fa
 }
 ```
 
-Responses add a generated UUID id. Names are stripped and must contain 1–120 characters. Dates are required ISO calendar dates and endDate must not precede startDate. Same-day and past trips are allowed. Database constraints also reject nulls, blank names, and reversed dates. Validation/malformed input returns 400 with application/problem+json. No authentication, ownership, edit/delete, or trip-list pagination is implemented. The server is configured for local development.
+Responses add a generated UUID id. Names are stripped and must contain 1–120 characters. Dates are required ISO calendar dates and endDate must not precede startDate. Same-day and past trips are allowed. Database constraints also reject nulls, blank names, and reversed dates. Validation/malformed input returns 400 with application/problem+json. No authentication, ownership, trip editing/deletion, or trip-list pagination is implemented. The server is configured for local development.
 
 ### Activities
 
@@ -78,13 +78,15 @@ The date must be within the trip, inclusive. The trimmed name must have 1–120 
 
 The day query sorts by startTime, then UUID. The response is `{ "items": [], "page": 0, "size": 50, "hasNext": false }` for a valid empty day. Page is zero-based, size defaults to 50 and must be 1–100, and overflowing offsets are rejected. A Slice query fetches one extra row instead of calculating a total count. Missing trips return 404; malformed queries and dates outside the trip return 400. Refresh the first page after changes; offset pages do not promise a live snapshot across concurrent inserts. POST is not idempotent and must not be automatically retried after an ambiguous response.
 
+PUT `/api/trips/{tripId}/activities/{activityId}` replaces the activity fields using the same JSON body and validation as creation; it returns 200 with the saved activity. The date may be changed within the parent trip. DELETE at the same path returns 204 with no body. Both operations return 404 for an unknown activity or an activity belonging to another trip. Updates and deletion lock the matching database row for the transaction; concurrent updates use last-write-wins semantics. No schema migration is required. The request model is shared with creation to keep field normalization and validation identical.
+
 ## Verification
 
 ```powershell
 .\mvnw.cmd verify
 ```
 
-Docker must be running. Testcontainers creates an isolated PostgreSQL database on a random port and removes it afterward; development data is never cleared by the tests. The 22 tests cover trip/activity persistence, migrations and reruns, HTTP create/read/list, input validation, status codes, database constraints, stable activity ordering, pagination, single-day boundaries, and health. Tests passed with JDK 25. Migration V3 was also applied when the local backend was restarted; existing trip reads remained available.
+Docker must be running. Testcontainers creates an isolated PostgreSQL database on a random port and removes it afterward; development data is never cleared by the tests. The 25 tests cover trip/activity persistence, migrations and reruns, HTTP create/read/list/update/delete, input validation, status codes, database constraints, stable activity ordering, pagination, single-day boundaries, and health. Tests passed with JDK 25. Migration V3 was also applied when the local backend was restarted; existing trip reads remained available.
 
 Mockito may emit a dynamic-agent warning on JDK 25; tests still run. Stop an application launched with java -jar before rebuilding the same JAR on Windows to avoid its file lock. No CI/CD or production deployment is configured.
 
