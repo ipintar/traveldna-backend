@@ -54,6 +54,7 @@ Flyway owns schema changes; Hibernate uses ddl-auto=validate and open-in-view=fa
 | DELETE | /api/trips/{id} | 204 with no body; removes the trip and all its activities; 404 if missing |
 | PUT | /api/trips/{id} | 200 with the saved trip; 400 for invalid input, 404 if missing, 409 if dates exclude activities |
 | POST | /api/trips/{id}/activities | 201 with the persisted activity; 400 for invalid input, 404 for a missing trip |
+| GET | /api/trips/{id}/activities/{activityId} | 200 with a single activity for reviewing saved state; 404 if missing or under another trip |
 | GET | /api/trips/{id}/activities?date=YYYY-MM-DD&page=0&size=50 | 200 with a bounded page of the selected day's activities; 404 for a missing trip |
 
 ```json
@@ -91,6 +92,8 @@ The day query sorts by startTime, then UUID. The response is `{ "items": [], "pa
 
 PUT `/api/trips/{tripId}/activities/{activityId}` replaces the activity fields using the same JSON body and validation as creation; it returns 200 with the saved activity. The date may be changed within the parent trip. DELETE at the same path returns 204 with no body. Both operations return 404 for an unknown activity or an activity belonging to another trip. Updates and deletion lock the matching database row for the transaction; concurrent updates use last-write-wins semantics. No schema migration is required. The request model is shared with creation to keep field normalization and validation identical.
 
+GET `/api/trips/{tripId}/activities/{activityId}` returns one activity by its stable ID, regardless of its day. The parent trip ID scopes the query; unknown activities or a different trip return 404, and malformed UUIDs return 400. The mobile app uses this bounded lookup to review an uncertain move without scanning paginated days. It does not acquire a write lock or change data. Moving an activity continues to use the existing PUT body with a different date; identity, time, name, and notes are retained when those fields are unchanged. Existing parent locking protects moves against concurrent trip shortening.
+
 ### Deleting a trip
 
 DELETE `/api/trips/{id}` acquires the same parent row lock as trip edits and activity writes, bulk-deletes the trip's activities, then deletes the trip in one transaction. Activities are not loaded into memory and the existing trip/day index supports the bulk delete. A rollback preserves both the trip and its activities. Success returns 204 with an empty body; missing trips return 404, and invalid UUIDs return 400. Concurrent creates/edits either complete before deletion or return 404 after it. There is no restore/archive endpoint and no new schema migration.
@@ -101,7 +104,7 @@ DELETE `/api/trips/{id}` acquires the same parent row lock as trip edits and act
 .\mvnw.cmd verify
 ```
 
-Docker must be running. Testcontainers creates an isolated PostgreSQL database on a random port and removes it afterward; development data is never cleared by the tests. The 43 tests cover trip/activity persistence, migrations and reruns, HTTP create/read/list/update/delete, input validation, status codes, database constraints, stable activity ordering, pagination, single-day boundaries, trip date conflicts, concurrent trip/activity writes in both orders, trip deletion/rollback/isolation, concurrent deletion/writes, Pageable bounds and stable sorting, and health. Tests passed with JDK 25. Migration V3 was also applied when the local backend was restarted; existing trip reads remained available.
+Docker must be running. Testcontainers creates an isolated PostgreSQL database on a random port and removes it afterward; development data is never cleared by the tests. The 45 tests cover trip/activity persistence, migrations and reruns, HTTP create/read/list/update/delete, input validation, status codes, database constraints, stable activity ordering, pagination, single-day boundaries, trip date conflicts, concurrent trip/activity writes in both orders, trip deletion/rollback/isolation, concurrent deletion/writes, Pageable bounds and stable sorting, activity moves between boundary days, single-activity review scoped by trip, and health. Tests passed with JDK 25. Migration V3 was also applied when the local backend was restarted; existing trip reads remained available.
 
 Mockito may emit a dynamic-agent warning on JDK 25; tests still run. Stop an application launched with java -jar before rebuilding the same JAR on Windows to avoid its file lock. No CI/CD or production deployment is configured.
 

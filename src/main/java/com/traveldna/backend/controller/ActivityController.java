@@ -53,4 +53,9 @@ public class ActivityController {
             @PageableDefault(size = 50) Pageable pageable) {
         return service.findDay(tripId, date, pageable);
     }
+
+    @GetMapping("/{activityId}")
+    ActivityResponse findById(@PathVariable UUID tripId, @PathVariable UUID activityId) {
+        return service.findById(tripId, activityId);
+    }
 }

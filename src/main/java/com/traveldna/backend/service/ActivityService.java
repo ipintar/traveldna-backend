@@ -53,6 +53,11 @@ public class ActivityService {
                 () -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Activity not found"));
     }
 
+    public ActivityResponse findById(UUID tripId, UUID activityId) {
+        return activities.findOneByIdAndTripId(activityId, tripId).map(ActivityResponse::from).orElseThrow(
+                () -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Activity not found"));
+    }
+
     public ActivityPage findDay(UUID tripId, LocalDate date, Pageable pageable) {
         if (pageable.getOffset() > Integer.MAX_VALUE) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Activity page offset is too large");

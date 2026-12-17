@@ -518,6 +518,48 @@ class TravelDnaApplicationTests {
         assertThat(jdbc.queryForObject("select count(*) from traveldna.activities", Integer.class)).isZero();
     }
 
+    @Test
+    void movesActivityBetweenBoundaryDaysPreservingIdentityAndContent() throws Exception {
+        var tripId = activityTrip();
+        var path = "/api/trips/" + tripId + "/activities";
+        var id = createActivity(path);
+        request("POST", path, activityJson("2027-05-16", "Morning", "08:00", ""));
+        request("POST", path, activityJson("2027-05-16", "Evening", "18:00", ""));
+        var moved = request("PUT", path + "/" + id, activityJson("2027-05-16", "Museum", "09:00", "Original"));
+        assertThat(moved.statusCode()).isEqualTo(200);
+        assertThat(moved.body()).contains(id.toString(), "\"date\":\"2027-05-16\"", "\"name\":\"Museum\"",
+                "\"startTime\":\"09:00\"", "\"notes\":\"Original\"");
+        assertThat(request("GET", path + "?date=2027-05-14", null).body()).contains("\"items\":[]");
+        var target = request("GET", path + "?date=2027-05-16", null).body();
+        assertThat(target.indexOf("Morning")).isLessThan(target.indexOf("Museum"));
+        assertThat(target.indexOf("Museum")).isLessThan(target.indexOf("Evening"));
+        assertThat(request("PUT", path + "/" + id, activityJson("2027-05-14", "Museum", "09:00", "Original")).statusCode()).isEqualTo(200);
+        assertThat(request("GET", path + "?date=2027-05-16", null).body()).doesNotContain(id.toString());
+        var original = request("GET", path + "/" + id, null).body();
+        for (var date : new String[]{"2027-05-13", "2027-05-17"}) {
+            assertThat(request("PUT", path + "/" + id, activityJson(date, "Changed", "10:00", "Changed")).statusCode()).isEqualTo(400);
+            assertThat(request("GET", path + "/" + id, null).body()).isEqualTo(original);
+        }
+        assertThat(jdbc.queryForObject("select count(*) from traveldna.activities", Integer.class)).isEqualTo(3);
+        assertThat(jdbc.queryForObject("select trip_id from traveldna.activities where id = ?", UUID.class, id)).isEqualTo(tripId);
+    }
+
+    @Test
+    void readsSingleActivityForMoveReviewOnlyWithinItsParentTrip() throws Exception {
+        var tripId = activityTrip();
+        var path = "/api/trips/" + tripId + "/activities";
+        var id = createActivity(path);
+        var single = path + "/" + id;
+        var response = request("GET", single, null);
+        assertThat(response.statusCode()).isEqualTo(200);
+        assertThat(response.body()).contains(id.toString(), "Museum", "Original", "2027-05-14");
+        assertThat(request("GET", "/api/trips/" + activityTrip() + "/activities/" + id, null).statusCode()).isEqualTo(404);
+        assertThat(request("GET", path + "/" + UUID.randomUUID(), null).statusCode()).isEqualTo(404);
+        assertThat(request("GET", path + "/invalid", null).statusCode()).isEqualTo(400);
+        request("DELETE", single, null);
+        assertThat(request("GET", single, null).statusCode()).isEqualTo(404);
+    }
+
     private void awaitTripLockWait() {
         var deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
         while (System.nanoTime() < deadline) {

@@ -26,5 +26,7 @@ public interface ActivityRepository extends JpaRepository<TripActivity, UUID> {
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     Optional<TripActivity> findByIdAndTripId(UUID id, UUID tripId);
 
+    Optional<TripActivity> findOneByIdAndTripId(UUID id, UUID tripId);
+
     Slice<TripActivity> findByTripIdAndDate(UUID tripId, LocalDate date, Pageable pageable);
 }
