@@ -4,6 +4,8 @@ import com.traveldna.backend.model.TripResponse;
 import com.traveldna.backend.model.CreateTripRequest;
 import com.traveldna.backend.service.TripService;
 
+import lombok.RequiredArgsConstructor;
+
 import java.util.List;
 import java.util.UUID;
 
@@ -13,20 +15,18 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.server.ResponseStatusException;
 import org.springframework.web.servlet.support.ServletUriComponentsBuilder;
 
+@RequiredArgsConstructor
 @RestController
 @RequestMapping("/api/trips")
 public class TripController {
     private final TripService service;
-
-    TripController(TripService service) {
-        this.service = service;
-    }
 
     @PostMapping
     ResponseEntity<TripResponse> create(@Valid @RequestBody CreateTripRequest request) {
@@ -39,6 +39,11 @@ public class TripController {
     @GetMapping
     List<TripResponse> findAll() {
         return service.findAll();
+    }
+
+    @PutMapping("/{id}")
+    TripResponse update(@PathVariable UUID id, @Valid @RequestBody CreateTripRequest request) {
+        return service.update(id, request);
     }
 
     @GetMapping("/{id}")

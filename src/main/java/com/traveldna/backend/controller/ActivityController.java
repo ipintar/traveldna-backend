@@ -5,6 +5,8 @@ import com.traveldna.backend.model.ActivityPage;
 import com.traveldna.backend.model.ActivityResponse;
 import com.traveldna.backend.service.ActivityService;
 
+import lombok.RequiredArgsConstructor;
+
 import java.time.LocalDate;
 import java.util.UUID;
 
@@ -21,12 +23,11 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
+@RequiredArgsConstructor
 @RestController
 @RequestMapping("/api/trips/{tripId}/activities")
 public class ActivityController {
     private final ActivityService service;
-
-    ActivityController(ActivityService service) { this.service = service; }
 
     @PostMapping
     ResponseEntity<ActivityResponse> create(@PathVariable UUID tripId, @Valid @RequestBody CreateActivityRequest request) {

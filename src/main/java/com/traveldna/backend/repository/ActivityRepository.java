@@ -13,6 +13,9 @@ import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Lock;
 
 public interface ActivityRepository extends JpaRepository<TripActivity, UUID> {
+    boolean existsByTripIdAndDateBefore(UUID tripId, LocalDate date);
+    boolean existsByTripIdAndDateAfter(UUID tripId, LocalDate date);
+
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     Optional<TripActivity> findByIdAndTripId(UUID id, UUID tripId);
 

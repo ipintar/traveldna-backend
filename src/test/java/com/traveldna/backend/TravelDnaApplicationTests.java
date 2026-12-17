@@ -34,6 +34,15 @@ class TravelDnaApplicationTests {
     @Autowired
     private Flyway flyway;
 
+    @Autowired
+    private org.springframework.transaction.PlatformTransactionManager transactionManager;
+
+    @Autowired
+    private com.traveldna.backend.service.TripService tripService;
+
+    @Autowired
+    private com.traveldna.backend.service.ActivityService activityService;
+
     @BeforeEach
     void clearTrips() {
         jdbc.update("delete from traveldna.activities");
@@ -326,4 +335,109 @@ class TravelDnaApplicationTests {
         assertThat(request("PUT", path + "/" + id, json).statusCode()).isEqualTo(404);
     }
 
+    private String tripJson(String name, String start, String end) {
+        return "{\"name\":\"%s\",\"startDate\":\"%s\",\"endDate\":\"%s\"}".formatted(name, start, end);
+    }
+
+    @Test
+    void updatesTripNameAndRangeWithoutReplacingItOrItsActivities() throws Exception {
+        var id = activityTrip();
+        var path = "/api/trips/" + id;
+        var activity = createActivity(path + "/activities");
+        var expanded = request("PUT", path, tripJson("  Extended trip  ", "2027-05-13", "2027-05-18"));
+        assertThat(expanded.statusCode()).isEqualTo(200);
+        assertThat(expanded.body()).contains(id.toString(), "\"name\":\"Extended trip\"", "2027-05-13", "2027-05-18");
+        assertThat(request("GET", path, null).body()).isEqualTo(expanded.body());
+        assertThat(request("GET", "/api/trips", null).body()).contains("Extended trip");
+        var shortened = request("PUT", path, tripJson("One day", "2027-05-14", "2027-05-14"));
+        assertThat(shortened.statusCode()).isEqualTo(200);
+        assertThat(request("GET", path + "/activities?date=2027-05-14", null).body()).contains(activity.toString());
+        assertThat(jdbc.queryForObject("select count(*) from traveldna.trips", Integer.class)).isEqualTo(1);
+        assertThat(jdbc.queryForObject("select count(*) from traveldna.activities", Integer.class)).isEqualTo(1);
+        assertThat(request("POST", path + "/activities", activityJson("2027-05-15", "Outside", "09:00", "")).statusCode()).isEqualTo(400);
+    }
+
+    @Test
+    void refusesToExcludeActivitiesAtEitherEndAndLeavesTripUnchanged() throws Exception {
+        var id = activityTrip();
+        var path = "/api/trips/" + id;
+        createActivity(path + "/activities");
+        request("POST", path + "/activities", activityJson("2027-05-16", "Last day", "09:00", ""));
+        var original = request("GET", path, null).body();
+        for (var body : java.util.List.of(tripJson("Changed", "2027-05-15", "2027-05-16"),
+                tripJson("Changed", "2027-05-14", "2027-05-15"), tripJson("Changed", "2027-05-15", "2027-05-15"))) {
+            var response = request("PUT", path, body);
+            assertThat(response.statusCode()).isEqualTo(409);
+            assertThat(response.headers().firstValue("Content-Type").orElseThrow()).startsWith("application/problem+json");
+            assertThat(request("GET", path, null).body()).isEqualTo(original);
+        }
+        assertThat(request("PUT", path, tripJson("Renamed", "2027-05-14", "2027-05-16")).statusCode()).isEqualTo(200);
+        assertThat(jdbc.queryForObject("select count(*) from traveldna.activities", Integer.class)).isEqualTo(2);
+    }
+
+    @Test
+    void movesEmptyTripsAndValidatesUpdatesAndMissingIds() throws Exception {
+        var path = "/api/trips/" + activityTrip();
+        for (var body : java.util.List.of("null", "{", "{}", tripJson(" ", "2027-05-14", "2027-05-16"),
+                tripJson("x".repeat(121), "2027-05-14", "2027-05-16"), tripJson("Trip", "invalid", "2027-05-16"),
+                tripJson("Trip", "2027-05-16", "2027-05-14"))) {
+            assertThat(request("PUT", path, body).statusCode()).isEqualTo(400);
+        }
+        assertThat(request("GET", path, null).body()).contains("Activity trip");
+        var valid = tripJson("x".repeat(120), "2028-02-29", "2028-02-29");
+        assertThat(request("PUT", path, valid).statusCode()).isEqualTo(200);
+        assertThat(request("PUT", "/api/trips/" + UUID.randomUUID(), valid).statusCode()).isEqualTo(404);
+        assertThat(request("PUT", "/api/trips/invalid", valid).statusCode()).isEqualTo(400);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"trip-first-create", "trip-first-update", "activity-first-create", "activity-first-update"})
+    void serializesTripDateChangesWithActivityWrites(String scenario) throws Exception {
+        var id = activityTrip();
+        var tripPath = "/api/trips/" + id;
+        var activityPath = tripPath + "/activities";
+        var activityId = scenario.endsWith("update") ? createActivity(activityPath) : null;
+        var day = java.time.LocalDate.parse("2027-05-16");
+        var activityRequest = new com.traveldna.backend.model.CreateActivityRequest(day, "Last day", "09:00", null);
+        var tripRequest = new com.traveldna.backend.model.CreateTripRequest("Shortened",
+                java.time.LocalDate.parse("2027-05-14"), java.time.LocalDate.parse("2027-05-15"));
+        try (var executor = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+            var pending = new java.util.concurrent.atomic.AtomicReference<java.util.concurrent.Future<HttpResponse<String>>>();
+            new org.springframework.transaction.support.TransactionTemplate(transactionManager).executeWithoutResult(status -> {
+                if (scenario.startsWith("trip-first")) {
+                    tripService.update(id, tripRequest);
+                    pending.set(executor.submit(() -> request(activityId == null ? "POST" : "PUT",
+                            activityId == null ? activityPath : activityPath + "/" + activityId,
+                            activityJson("2027-05-16", "Last day", "09:00", ""))));
+                } else {
+                    if (activityId == null) activityService.create(id, activityRequest);
+                    else activityService.update(id, activityId, activityRequest);
+                    pending.set(executor.submit(() -> request("PUT", tripPath,
+                            tripJson("Shortened", "2027-05-14", "2027-05-15"))));
+                }
+                awaitTripLockWait();
+                assertThat(pending.get().isDone()).isFalse();
+            });
+            var response = pending.get().get(10, java.util.concurrent.TimeUnit.SECONDS);
+            assertThat(response.statusCode()).isEqualTo(scenario.startsWith("trip-first") ? 400 : 409);
+        }
+        assertThat(jdbc.queryForObject("""
+                select count(*) from traveldna.activities a join traveldna.trips t on a.trip_id = t.id
+                where a.activity_date < t.start_date or a.activity_date > t.end_date
+                """, Integer.class)).isZero();
+    }
+
+    private void awaitTripLockWait() {
+        var deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
+        while (System.nanoTime() < deadline) {
+            jdbc.execute("select pg_stat_clear_snapshot()");
+            if (jdbc.queryForObject("""
+                    select count(*) from pg_stat_activity where datname = current_database()
+                    and wait_event_type = 'Lock' and query like '%trips%'
+                    """, Integer.class) > 0) return;
+            try { Thread.sleep(20); }
+            catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); throw new AssertionError(interrupted); }
+        }
+        throw new AssertionError("Expected the concurrent request to wait for the trip row lock");
+    }
 }

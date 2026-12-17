@@ -10,11 +10,14 @@ Java REST API for the TravelDNA travel planning app. The companion Android/iOS a
 | Spring Boot | 4.2.0 |
 | Maven / Wrapper | 3.9.16 / 3.3.4 |
 | PostgreSQL image | postgres:18.7-bookworm |
+| Lombok | 1.18.48, managed by Spring Boot; compile-time annotation processing only |
 | Persistence | Spring Data JPA, Hibernate, Flyway |
 | HTTP / validation | Spring MVC, Jakarta Bean Validation, Problem Details |
 | Tests | JUnit, AssertJ, Testcontainers; Spring Boot dependency management |
 
 Maven 3.9.16 is used because the installed IntelliJ IDEA 2025.3.3 importer fails with Maven 3.10.2. Spring Boot manages dependency and plugin versions. PostgreSQL uses a fixed supported 18.x version. Sources: [Spring Boot requirements](https://docs.spring.io/spring-boot/system-requirements.html), [Maven releases](https://maven.apache.org/docs/history.html), [PostgreSQL image](https://hub.docker.com/_/postgres).
+
+Lombok removes repetitive getters and constructor wiring: entities use `@Getter` and a protected `@NoArgsConstructor`; services/controllers use `@RequiredArgsConstructor` with final dependency fields. DTOs remain Java records and entity update methods remain explicit. Avoid `@Data` and blanket setters on JPA entities so generated equality, string output, and unrestricted mutation do not bypass intentional entity behavior. The compiler processor is configured explicitly for JDK 25; Lombok is provided-only and excluded from the executable JAR. Generated methods are ordinary Java methods with no runtime reflection or Lombok initialization. Sources: [Lombok Maven setup](https://projectlombok.org/setup/maven), [generated getters](https://projectlombok.org/features/GetterSetter), [release notes](https://projectlombok.org/changelog).
 
 ## Local development
 
@@ -48,6 +51,7 @@ Flyway owns schema changes; Hibernate uses ddl-auto=validate and open-in-view=fa
 | POST | /api/trips | 201 with a trip and Location header |
 | GET | /api/trips | 200 array, sorted by startDate, name, UUID; empty array when no trips |
 | GET | /api/trips/{id} | 200 for a trip, 404 if missing; invalid UUID returns 400 |
+| PUT | /api/trips/{id} | 200 with the saved trip; 400 for invalid input, 404 if missing, 409 if dates exclude activities |
 | POST | /api/trips/{id}/activities | 201 with the persisted activity; 400 for invalid input, 404 for a missing trip |
 | GET | /api/trips/{id}/activities?date=YYYY-MM-DD&page=0&size=50 | 200 with a bounded page of the selected day's activities; 404 for a missing trip |
 
@@ -59,7 +63,13 @@ Flyway owns schema changes; Hibernate uses ddl-auto=validate and open-in-view=fa
 }
 ```
 
-Responses add a generated UUID id. Names are stripped and must contain 1–120 characters. Dates are required ISO calendar dates and endDate must not precede startDate. Same-day and past trips are allowed. Database constraints also reject nulls, blank names, and reversed dates. Validation/malformed input returns 400 with application/problem+json. No authentication, ownership, trip editing/deletion, or trip-list pagination is implemented. The server is configured for local development.
+Responses add a generated UUID id. Names are stripped and must contain 1–120 characters. Dates are required ISO calendar dates and endDate must not precede startDate. Same-day and past trips are allowed. Database constraints also reject nulls, blank names, and reversed dates. Validation/malformed input returns 400 with application/problem+json. No authentication, ownership, trip deletion, or trip-list pagination is implemented. The server is configured for local development.
+
+### Editing a trip
+
+PUT `/api/trips/{id}` accepts the same name/startDate/endDate body and validation as POST, using the existing request model. Expanding or moving an empty trip is allowed. Shortening a trip is allowed only if every activity remains within the new inclusive range. Otherwise the server returns 409 with application/problem+json and changes neither the trip nor its activities. Activities are never moved or deleted automatically.
+
+Trip updates and activity creation/update acquire the same parent trip row lock before validating dates. This prevents a concurrent activity write from escaping a shortened range. Existence queries use the existing trip/day index without loading activity collections. No migration or dependency changes are required. Concurrent trip edits use last-write-wins semantics.
 
 ### Activities
 
@@ -86,7 +96,7 @@ PUT `/api/trips/{tripId}/activities/{activityId}` replaces the activity fields u
 .\mvnw.cmd verify
 ```
 
-Docker must be running. Testcontainers creates an isolated PostgreSQL database on a random port and removes it afterward; development data is never cleared by the tests. The 25 tests cover trip/activity persistence, migrations and reruns, HTTP create/read/list/update/delete, input validation, status codes, database constraints, stable activity ordering, pagination, single-day boundaries, and health. Tests passed with JDK 25. Migration V3 was also applied when the local backend was restarted; existing trip reads remained available.
+Docker must be running. Testcontainers creates an isolated PostgreSQL database on a random port and removes it afterward; development data is never cleared by the tests. The 32 tests cover trip/activity persistence, migrations and reruns, HTTP create/read/list/update/delete, input validation, status codes, database constraints, stable activity ordering, pagination, single-day boundaries, trip date conflicts, concurrent trip/activity writes in both orders, and health. Tests passed with JDK 25. Migration V3 was also applied when the local backend was restarted; existing trip reads remained available.
 
 Mockito may emit a dynamic-agent warning on JDK 25; tests still run. Stop an application launched with java -jar before rebuilding the same JAR on Windows to avoid its file lock. No CI/CD or production deployment is configured.
 

@@ -2,29 +2,46 @@ package com.traveldna.backend.service;
 
 import com.traveldna.backend.entity.Trip;
 import com.traveldna.backend.repository.TripRepository;
+import com.traveldna.backend.repository.ActivityRepository;
 import com.traveldna.backend.model.TripResponse;
 import com.traveldna.backend.model.CreateTripRequest;
+
+import lombok.RequiredArgsConstructor;
 
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 
 import org.springframework.data.domain.Sort;
+import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.server.ResponseStatusException;
 
+@RequiredArgsConstructor
 @Service
 @Transactional(readOnly = true)
 public class TripService {
     private final TripRepository repository;
-
-    TripService(TripRepository repository) {
-        this.repository = repository;
-    }
+    private final ActivityRepository activities;
 
     @Transactional
     public TripResponse create(CreateTripRequest request) {
         var trip = repository.save(new Trip(request.name(), request.startDate(), request.endDate()));
+        return TripResponse.from(trip);
+    }
+
+    @Transactional
+    public TripResponse update(UUID id, CreateTripRequest request) {
+        var trip = repository.findForUpdate(id).orElseThrow(
+                () -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Trip not found"));
+        if ((!trip.getStartDate().equals(request.startDate()) || !trip.getEndDate().equals(request.endDate()))
+                && (activities.existsByTripIdAndDateBefore(id, request.startDate())
+                    || activities.existsByTripIdAndDateAfter(id, request.endDate()))) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT,
+                    "Existing activities fall outside these dates. Move or delete them before shortening the trip.");
+        }
+        trip.update(request.name(), request.startDate(), request.endDate());
         return TripResponse.from(trip);
     }
 

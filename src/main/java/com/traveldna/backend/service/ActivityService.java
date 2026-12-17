@@ -7,6 +7,8 @@ import com.traveldna.backend.model.ActivityResponse;
 import com.traveldna.backend.model.ActivityPage;
 import com.traveldna.backend.model.CreateActivityRequest;
 
+import lombok.RequiredArgsConstructor;
+
 import java.time.LocalDate;
 import java.time.LocalTime;
 import java.util.UUID;
@@ -18,27 +20,23 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.server.ResponseStatusException;
 
+@RequiredArgsConstructor
 @Service
 @Transactional(readOnly = true)
 public class ActivityService {
     private final TripRepository trips;
     private final ActivityRepository activities;
 
-    ActivityService(TripRepository trips, ActivityRepository activities) {
-        this.trips = trips;
-        this.activities = activities;
-    }
-
     @Transactional
     public ActivityResponse create(UUID tripId, CreateActivityRequest request) {
-        requireTripDay(tripId, request.date());
+        requireTripDay(tripId, request.date(), true);
         return ActivityResponse.from(activities.save(new TripActivity(tripId, request.date(), request.name(),
                 LocalTime.parse(request.startTime()), request.notes())));
     }
 
     @Transactional
     public ActivityResponse update(UUID tripId, UUID activityId, CreateActivityRequest request) {
-        requireTripDay(tripId, request.date());
+        requireTripDay(tripId, request.date(), true);
         var activity = requireActivity(tripId, activityId);
         activity.update(request.date(), request.name(), LocalTime.parse(request.startTime()), request.notes());
         return ActivityResponse.from(activity);
@@ -58,14 +56,14 @@ public class ActivityService {
         if (page < 0 || size < 1 || size > 100 || (long) page * size > Integer.MAX_VALUE) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Invalid activity pagination");
         }
-        requireTripDay(tripId, date);
+        requireTripDay(tripId, date, false);
         var slice = activities.findByTripIdAndDate(tripId, date,
                 PageRequest.of(page, size, Sort.by("startTime", "id")));
         return new ActivityPage(slice.stream().map(ActivityResponse::from).toList(), page, size, slice.hasNext());
     }
 
-    private void requireTripDay(UUID tripId, LocalDate date) {
-        var trip = trips.findById(tripId).orElseThrow(
+    private void requireTripDay(UUID tripId, LocalDate date, boolean lockForWrite) {
+        var trip = (lockForWrite ? trips.findForUpdate(tripId) : trips.findById(tripId)).orElseThrow(
                 () -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Trip not found"));
         if (date.isBefore(trip.getStartDate()) || date.isAfter(trip.getEndDate())) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Activity date must be within the trip");
