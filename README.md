@@ -43,10 +43,11 @@ The Compose project name remains traveldna, reusing the existing traveldna_postg
 
 ## Database and API
 
-Flyway owns schema changes; Hibernate uses ddl-auto=validate and open-in-view=false. Migration V1 creates schema traveldna; V2 creates traveldna.trips; V3 adds activities and the trip/day/time index without changing existing trips. Flyway history is explicitly stored in public.flyway_schema_history to keep repeated starts reliable. In pgAdmin connect to localhost:5433 as traveldna using the .env password, then inspect Schemas > traveldna > Tables.
+Flyway owns schema changes; Hibernate uses ddl-auto=validate and open-in-view=false. Migration V1 creates schema traveldna; V2 creates traveldna.trips; V3 adds activities and the trip/day/time index; V4 adds optional activity location fields without changing existing activity data. Flyway history is explicitly stored in public.flyway_schema_history to keep repeated starts reliable. In pgAdmin connect to localhost:5433 as traveldna using the .env password, then inspect Schemas > traveldna > Tables.
 
 | Method | Path | Behavior |
 | --- | --- | --- |
+| GET | /api/places/search?query=Colosseum%2C%20Rome | Up to five place suggestions; 400 invalid query, 429 rate/budget limit, 503 unavailable/unconfigured, 502/504 provider failure/timeout |
 | GET | /actuator/health | 200 with status UP; includes database health without internal details |
 | POST | /api/trips | 201 with a trip and Location header |
 | GET | /api/trips | 200 array, sorted by startDate, name, UUID; empty array when no trips |
@@ -98,13 +99,28 @@ GET `/api/trips/{tripId}/activities/{activityId}` returns one activity by its st
 
 DELETE `/api/trips/{id}` acquires the same parent row lock as trip edits and activity writes, bulk-deletes the trip's activities, then deletes the trip in one transaction. Activities are not loaded into memory and the existing trip/day index supports the bulk delete. A rollback preserves both the trip and its activities. Success returns 204 with an empty body; missing trips return 404, and invalid UUIDs return 400. Concurrent creates/edits either complete before deletion or return 404 after it. There is no restore/archive endpoint and no new schema migration.
 
+### Place search and API key setup
+
+1. Sign in at [Geoapify My projects](https://myprojects.geoapify.com/) and create a project for TravelDNA. Open its API keys tab and copy the key.
+2. Add `GEOAPIFY_API_KEY=your_key_here` as a new line in the existing ignored backend `.env` file. Do not replace the file: it also holds local database settings. Use the plain value without wrapping quotes, and never commit or paste the key into chat/logs.
+3. Restart the backend from this repository root so `.env` is loaded. Flyway applies V4 automatically. Without a key the backend still starts and all trip/activity operations remain available; only place search returns 503.
+4. Run the mobile app, open Add/Edit activity, and search for a place plus a city, for example `Colosseum, Rome`. Select a result before saving. The API key is never part of the mobile build or response.
+
+GET `/api/places/search?query=...` trims the query and accepts 3–200 characters. The Java HTTP client calls the documented Geoapify Forward Geocoding endpoint with the complete query, five results, and English language. The default IP-based country preference is preserved. Forward geocoding avoids address autocomplete suggestions dominated by a trailing input fragment; incomplete city names and misspellings can still produce different matches. Only validated placeId/name/address/latitude/longitude fields are returned. The backend filters incomplete results, deduplicates IDs, does not follow redirects, uses a 2-second connect / 4-second request timeout, and returns sanitized errors without provider bodies, request URIs, or key-bearing exception causes.
+
+The default per-process limiter allows one upstream call per 250 ms (at most four per second) and 2,500 attempts per UTC day. Limits can be changed through `GEOAPIFY_REQUESTS_PER_SECOND` (1–5) and `GEOAPIFY_DAILY_LIMIT`. There are no automatic retries or new SDK dependencies. Counts are in memory, reset on restart, and do not coordinate multiple backend instances or other projects sharing the same account. Monitor provider usage and use appropriate account-wide limits before scaling deployment. Nearby device-location prioritization is deferred and disabled by default; no device coordinates are used for search. Current free-plan quota and attribution rules are described by [Geoapify pricing](https://www.geoapify.com/pricing/) and [autocomplete documentation](https://apidocs.geoapify.com/docs/geocoding/address-autocomplete/).
+
+Activity requests/responses have an optional `location` object: `{ "placeId": "provider-id", "name": "Colosseum", "address": "Piazza del Colosseo, Rome", "latitude": 41.89021, "longitude": 12.49223 }`. All five fields are required inside a non-null location. Limits are 1,024/200/500 characters for ID/name/address, latitude −90…90 and longitude −180…180. Coordinates use NUMERIC(12,9). A null/omitted location creates no location, or clears it on a full activity PUT; clients must include the saved location when retaining it during edits/moves. The database enforces an all-or-none location. Saving uses the selected snapshot and does not spend another geocoding request. Geoapify/OpenStreetMap attribution is displayed alongside search results and saved places in the app.
+
+Automated provider tests use a local HTTP stub and dummy keys; no real Geoapify key or quota is required. Live provider results and the mobile layout must be checked manually after setting the local key. For a deployed server, restrict the server key to its public egress IP where practical; browser referrer/CORS restrictions are not a substitute for server restrictions.
+
 ## Verification
 
 ```powershell
 .\mvnw.cmd verify
 ```
 
-Docker must be running. Testcontainers creates an isolated PostgreSQL database on a random port and removes it afterward; development data is never cleared by the tests. The 45 tests cover trip/activity persistence, migrations and reruns, HTTP create/read/list/update/delete, input validation, status codes, database constraints, stable activity ordering, pagination, single-day boundaries, trip date conflicts, concurrent trip/activity writes in both orders, trip deletion/rollback/isolation, concurrent deletion/writes, Pageable bounds and stable sorting, activity moves between boundary days, single-activity review scoped by trip, and health. Tests passed with JDK 25. Migration V3 was also applied when the local backend was restarted; existing trip reads remained available.
+Docker must be running. Testcontainers creates an isolated PostgreSQL database on a random port and removes it afterward; development data is never cleared by the tests. The 63 tests cover trip/activity persistence, migrations and reruns, HTTP create/read/list/update/delete, input validation, status codes, database constraints, stable activity ordering, pagination, single-day boundaries, trip date conflicts, concurrent trip/activity writes in both orders, trip deletion/rollback/isolation, concurrent deletion/writes, Pageable bounds and stable sorting, activity moves between boundary days, single-activity review scoped by trip, location validation/persistence/removal, provider errors/timeouts, search limits, and health. Tests passed with JDK 25. Migration V3 was also applied when the local backend was restarted; existing trip reads remained available.
 
 Mockito may emit a dynamic-agent warning on JDK 25; tests still run. Stop an application launched with java -jar before rebuilding the same JAR on Windows to avoid its file lock. No CI/CD or production deployment is configured.
 

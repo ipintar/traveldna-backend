@@ -23,7 +23,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 @Import(TestcontainersConfiguration.class)
-@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = "geoapify.api-key=")
 class TravelDnaApplicationTests {
     @Value("${local.server.port}")
     private int port;
@@ -146,7 +146,7 @@ class TravelDnaApplicationTests {
         assertThat(jdbc.queryForObject(
                 "select count(*) from information_schema.schemata where schema_name = 'traveldna'",
                 Integer.class)).isEqualTo(1);
-        assertThat(flyway.info().current().getVersion().getVersion()).isEqualTo("3");
+        assertThat(flyway.info().current().getVersion().getVersion()).isEqualTo("4");
         assertThat(flyway.info().pending()).isEmpty();
         assertThat(flyway.migrate().migrationsExecuted).isZero();
     }
@@ -410,7 +410,7 @@ class TravelDnaApplicationTests {
         var activityPath = tripPath + "/activities";
         var activityId = scenario.endsWith("update") ? createActivity(activityPath) : null;
         var day = java.time.LocalDate.parse("2027-05-16");
-        var activityRequest = new com.traveldna.backend.model.CreateActivityRequest(day, "Last day", "09:00", null);
+        var activityRequest = new com.traveldna.backend.model.CreateActivityRequest(day, "Last day", "09:00", null, null);
         var tripRequest = new com.traveldna.backend.model.CreateTripRequest("Shortened",
                 java.time.LocalDate.parse("2027-05-14"), java.time.LocalDate.parse("2027-05-15"));
         try (var executor = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
@@ -490,7 +490,7 @@ class TravelDnaApplicationTests {
         var activityId = createActivity(path + "/activities");
         var day = java.time.LocalDate.parse("2027-05-14");
         var tripRequest = new com.traveldna.backend.model.CreateTripRequest("Edited", day, day.plusDays(2));
-        var activityRequest = new com.traveldna.backend.model.CreateActivityRequest(day, "Edited", "12:00", null);
+        var activityRequest = new com.traveldna.backend.model.CreateActivityRequest(day, "Edited", "12:00", null, null);
         try (var executor = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
             var pending = new java.util.concurrent.atomic.AtomicReference<java.util.concurrent.Future<HttpResponse<String>>>();
             new org.springframework.transaction.support.TransactionTemplate(transactionManager).executeWithoutResult(status -> {
@@ -558,6 +558,73 @@ class TravelDnaApplicationTests {
         assertThat(request("GET", path + "/invalid", null).statusCode()).isEqualTo(400);
         request("DELETE", single, null);
         assertThat(request("GET", single, null).statusCode()).isEqualTo(404);
+    }
+
+    private String locationJson() {
+        return """
+                {"placeId":"geoapify-test-place","name":"Colosseum","address":"Piazza del Colosseo, Rome",
+                 "latitude":41.89021,"longitude":12.49223}
+                """.strip();
+    }
+
+    private String withLocation(String activity, String location) {
+        return activity.substring(0, activity.length() - 1) + ",\"location\":" + location + "}";
+    }
+
+    @Test
+    void persistsEditsMovesAndRemovesSelectedLocation() throws Exception {
+        var path = "/api/trips/" + activityTrip() + "/activities";
+        var created = request("POST", path, withLocation(activityJson("2027-05-14", "Visit", "09:00", "Tickets"), locationJson()));
+        assertThat(created.statusCode()).isEqualTo(201);
+        var matcher = java.util.regex.Pattern.compile("\"id\":\"([^\"]+)\"").matcher(created.body());
+        assertThat(matcher.find()).isTrue();
+        var id = UUID.fromString(matcher.group(1));
+        var single = path + "/" + id;
+        assertThat(created.body()).contains("Colosseum", "41.89021", "12.49223", "geoapify-test-place");
+        assertThat(jdbc.queryForObject("select place_name from traveldna.activities where id = ?", String.class, id)).isEqualTo("Colosseum");
+        assertThat(request("GET", path + "?date=2027-05-14", null).body()).contains("Piazza del Colosseo");
+        var changed = locationJson().replace("Colosseum", "Roman Forum");
+        assertThat(request("PUT", single, withLocation(activityJson("2027-05-16", "Visit", "09:00", "Tickets"), changed)).statusCode()).isEqualTo(200);
+        assertThat(request("GET", single, null).body()).contains("Roman Forum", "geoapify-test-place", "2027-05-16");
+        assertThat(request("PUT", single, withLocation(activityJson("2027-05-16", "Visit", "09:00", "Tickets"), "null")).statusCode()).isEqualTo(200);
+        assertThat(request("GET", single, null).body()).contains("\"location\":null");
+        assertThat(jdbc.queryForObject("select place_id from traveldna.activities where id = ?", String.class, id)).isNull();
+    }
+
+    @Test
+    void rejectsIncompleteOrOutOfRangeLocationsWithoutChangingActivity() throws Exception {
+        var path = "/api/trips/" + activityTrip() + "/activities";
+        var id = createActivity(path);
+        var original = request("GET", path + "/" + id, null).body();
+        for (var location : java.util.List.of("{}", locationJson().replace("41.89021", "91"),
+                locationJson().replace("12.49223", "-181"), locationJson().replace("Colosseum", " "),
+                locationJson().replace("geoapify-test-place", "x".repeat(1025)), locationJson().replace("Colosseum", "x".repeat(201)),
+                locationJson().replace("Piazza del Colosseo, Rome", "x".repeat(501)))) {
+            var body = withLocation(activityJson("2027-05-14", "Changed", "10:00", "Changed"), location);
+            assertThat(request("PUT", path + "/" + id, body).statusCode()).isEqualTo(400);
+            assertThat(request("POST", path, body).statusCode()).isEqualTo(400);
+            assertThat(request("GET", path + "/" + id, null).body()).isEqualTo(original);
+        }
+    }
+
+    @Test
+    void databaseRejectsPartialLocationsAndInvalidCoordinates() throws Exception {
+        var id = createActivity("/api/trips/" + activityTrip() + "/activities");
+        assertThatThrownBy(() -> jdbc.update("update traveldna.activities set place_id = 'partial' where id = ?", id))
+                .isInstanceOf(DataIntegrityViolationException.class);
+        assertThatThrownBy(() -> jdbc.update("""
+                update traveldna.activities set place_id = 'id', place_name = 'Name', place_address = 'Address',
+                place_latitude = 91, place_longitude = 12 where id = ?
+                """, id)).isInstanceOf(DataIntegrityViolationException.class);
+    }
+
+    @Test
+    void placeSearchRejectsInvalidInputAndWorksWithoutConfiguredKeyForOtherFeatures() throws Exception {
+        assertThat(request("GET", "/api/places/search", null).statusCode()).isEqualTo(400);
+        assertThat(request("GET", "/api/places/search?query=a", null).statusCode()).isEqualTo(400);
+        assertThat(request("GET", "/api/places/search?query=Co", null).statusCode()).isEqualTo(503);
+        assertThat(request("GET", "/api/places/search?query=Rome", null).statusCode()).isEqualTo(503);
+        assertThat(request("GET", "/api/trips", null).statusCode()).isEqualTo(200);
     }
 
     private void awaitTripLockWait() {

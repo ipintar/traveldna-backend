@@ -31,8 +31,9 @@ public class ActivityService {
     @Transactional
     public ActivityResponse create(UUID tripId, CreateActivityRequest request) {
         requireTripDay(tripId, request.date(), true);
-        return ActivityResponse.from(activities.save(new TripActivity(tripId, request.date(), request.name(),
-                LocalTime.parse(request.startTime()), request.notes())));
+        var activity = new TripActivity(tripId, request.date(), request.name(), LocalTime.parse(request.startTime()), request.notes());
+        applyLocation(activity, request);
+        return ActivityResponse.from(activities.save(activity));
     }
 
     @Transactional
@@ -40,12 +41,19 @@ public class ActivityService {
         requireTripDay(tripId, request.date(), true);
         var activity = requireActivity(tripId, activityId);
         activity.update(request.date(), request.name(), LocalTime.parse(request.startTime()), request.notes());
+        applyLocation(activity, request);
         return ActivityResponse.from(activity);
     }
 
     @Transactional
     public void delete(UUID tripId, UUID activityId) {
         activities.delete(requireActivity(tripId, activityId));
+    }
+
+    private void applyLocation(TripActivity activity, CreateActivityRequest request) {
+        var location = request.location();
+        if (location == null) activity.setLocation(null, null, null, null, null);
+        else activity.setLocation(location.placeId(), location.name(), location.address(), location.latitude(), location.longitude());
     }
 
     private TripActivity requireActivity(UUID tripId, UUID activityId) {

@@ -1,5 +1,6 @@
 package com.traveldna.backend.entity;
 
+import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.LocalTime;
 import java.util.UUID;
@@ -37,6 +38,25 @@ public class TripActivity {
 
     @Column(length = 1000)
     private String notes;
+
+    @Column(name = "place_id", length = 1024)
+    private String placeId;
+    @Column(name = "place_name", length = 200)
+    private String placeName;
+    @Column(name = "place_address", length = 500)
+    private String placeAddress;
+    @Column(name = "place_latitude", precision = 12, scale = 9)
+    private BigDecimal placeLatitude;
+    @Column(name = "place_longitude", precision = 12, scale = 9)
+    private BigDecimal placeLongitude;
+
+    public void setLocation(String placeId, String name, String address, BigDecimal latitude, BigDecimal longitude) {
+        this.placeId = placeId;
+        this.placeName = name;
+        this.placeAddress = address;
+        this.placeLatitude = latitude;
+        this.placeLongitude = longitude;
+    }
 
     public TripActivity(UUID tripId, LocalDate date, String name, LocalTime startTime, String notes) {
         this.tripId = tripId;
