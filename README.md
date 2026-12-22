@@ -143,3 +143,9 @@ Duration describes planned local clock time without timezone conversion. An acti
 Intervals are half-open: touching endpoints do not conflict. Activities without a duration are excluded. The query checks the previous day and any following day reached by the draft, so existing and proposed overnight activities are covered. An excluded ID must belong to this trip; missing trips/activities return 404 and invalid times, durations or dates outside the trip return 400. A null duration returns an empty preview. The endpoint does not write or lock activities. The preview is advisory and may become stale after concurrent edits; saving remains allowed and existing write behavior is unchanged.
 
 Verification for this change: JDK 25, `./mvnw.cmd '-Dtest=TravelDnaApplicationTests#overlapCheck*' verify` (three targeted integration tests). Restart the backend normally before manual testing.
+
+### Optional activity link
+
+Activity create/update requests and responses include nullable `link`. Blank input is normalized to null; a full PUT clears an omitted/null/blank link. Accepted values are absolute HTTP/HTTPS URLs of at most 2048 characters, without credentials, internal whitespace or control characters, with a valid host and optional port 1-65535. URI syntax and scheme are checked without resolving hosts or sending requests. V6 adds one nullable VARCHAR column and basic database guards; existing activities remain unset. No index, external integration, dependency or version changes are required.
+
+Restart the backend normally to apply V6 before manual testing. Relevant verification on JDK 25: `./mvnw.cmd '-Dtest=TravelDnaApplicationTests#activityLink*' verify` (three targeted tests). The full suite was not rerun.

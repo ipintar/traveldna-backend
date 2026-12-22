@@ -49,6 +49,9 @@ public class TripActivity {
     @Column(length = 32)
     private ActivityCategory category;
 
+    @Column(length = 2048)
+    private String link;
+
     @Column(name = "place_id", length = 1024)
     private String placeId;
     @Column(name = "place_name", length = 200)
@@ -69,7 +72,7 @@ public class TripActivity {
     }
 
     public TripActivity(UUID tripId, LocalDate date, String name, LocalTime startTime, String notes,
-            Integer durationMinutes, ActivityCategory category) {
+            Integer durationMinutes, ActivityCategory category, String link) {
         this.tripId = tripId;
         this.date = date;
         this.name = name;
@@ -77,15 +80,17 @@ public class TripActivity {
         this.notes = notes;
         this.durationMinutes = durationMinutes;
         this.category = category;
+        this.link = link;
     }
 
     public void update(LocalDate date, String name, LocalTime startTime, String notes,
-            Integer durationMinutes, ActivityCategory category) {
+            Integer durationMinutes, ActivityCategory category, String link) {
         this.date = date;
         this.name = name;
         this.startTime = startTime;
         this.notes = notes;
         this.durationMinutes = durationMinutes;
         this.category = category;
+        this.link = link;
     }
 }
