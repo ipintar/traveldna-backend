@@ -7,6 +7,10 @@ import com.traveldna.backend.model.ActivityResponse;
 import com.traveldna.backend.model.ActivityOverlapRequest;
 import com.traveldna.backend.model.ActivityOverlaps;
 import com.traveldna.backend.service.ActivityService;
+import com.traveldna.backend.service.ActivityConnectionService;
+import com.traveldna.backend.model.ActivityConnectionRequest;
+import com.traveldna.backend.model.ActivityPredecessor;
+import com.traveldna.backend.model.ActivityPredecessorRequest;
 
 import lombok.RequiredArgsConstructor;
 
@@ -33,6 +37,19 @@ import org.springframework.web.bind.annotation.RestController;
 @RequestMapping("/api/trips/{tripId}/activities")
 public class ActivityController {
     private final ActivityService service;
+    private final ActivityConnectionService connections;
+
+    @PostMapping("/previous-location")
+    ActivityPredecessor previousLocation(@PathVariable UUID tripId, @Valid @RequestBody ActivityPredecessorRequest request) {
+        return service.findPrevious(tripId, request);
+    }
+
+    @PutMapping("/{activityId}/connection")
+    ResponseEntity<Void> updateConnection(@PathVariable UUID tripId, @PathVariable UUID activityId,
+            @Valid @RequestBody ActivityConnectionRequest request) {
+        connections.update(tripId, activityId, request);
+        return ResponseEntity.noContent().build();
+    }
 
     @PostMapping
     ResponseEntity<ActivityResponse> create(@PathVariable UUID tripId, @Valid @RequestBody CreateActivityRequest request) {

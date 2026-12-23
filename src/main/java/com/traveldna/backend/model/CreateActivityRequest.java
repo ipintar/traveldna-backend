@@ -21,7 +21,8 @@ public record CreateActivityRequest(
         @Valid PlaceLocation location,
         @Min(1) @Max(1440) Integer durationMinutes,
         ActivityCategory category,
-        @Size(max = 2048) String link) {
+        @Size(max = 2048) String link,
+        @Valid IncomingActivityConnection incomingConnection) {
     public CreateActivityRequest {
         name = name == null ? null : name.strip();
         notes = notes == null || notes.isBlank() ? null : notes.strip();

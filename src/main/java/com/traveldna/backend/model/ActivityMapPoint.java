@@ -6,4 +6,5 @@ import java.time.LocalTime;
 import java.util.UUID;
 
 public record ActivityMapPoint(UUID id, String name, @JsonFormat(pattern = "HH:mm") LocalTime startTime,
-        Integer durationMinutes, String placeName, String address, BigDecimal latitude, BigDecimal longitude) {}
+        Integer durationMinutes, String placeName, String address, BigDecimal latitude, BigDecimal longitude,
+        UUID targetActivityId, TransportMode transportMode) {}

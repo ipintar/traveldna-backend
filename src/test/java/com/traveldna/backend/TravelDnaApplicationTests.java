@@ -146,7 +146,7 @@ class TravelDnaApplicationTests {
         assertThat(jdbc.queryForObject(
                 "select count(*) from information_schema.schemata where schema_name = 'traveldna'",
                 Integer.class)).isEqualTo(1);
-        assertThat(flyway.info().current().getVersion().getVersion()).isEqualTo("6");
+        assertThat(flyway.info().current().getVersion().getVersion()).isEqualTo("7");
         assertThat(flyway.info().pending()).isEmpty();
         assertThat(flyway.migrate().migrationsExecuted).isZero();
     }
@@ -410,7 +410,7 @@ class TravelDnaApplicationTests {
         var activityPath = tripPath + "/activities";
         var activityId = scenario.endsWith("update") ? createActivity(activityPath) : null;
         var day = java.time.LocalDate.parse("2027-05-16");
-        var activityRequest = new com.traveldna.backend.model.CreateActivityRequest(day, "Last day", "09:00", null, null, null, null, null);
+        var activityRequest = new com.traveldna.backend.model.CreateActivityRequest(day, "Last day", "09:00", null, null, null, null, null, null);
         var tripRequest = new com.traveldna.backend.model.CreateTripRequest("Shortened",
                 java.time.LocalDate.parse("2027-05-14"), java.time.LocalDate.parse("2027-05-15"));
         try (var executor = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
@@ -490,7 +490,7 @@ class TravelDnaApplicationTests {
         var activityId = createActivity(path + "/activities");
         var day = java.time.LocalDate.parse("2027-05-14");
         var tripRequest = new com.traveldna.backend.model.CreateTripRequest("Edited", day, day.plusDays(2));
-        var activityRequest = new com.traveldna.backend.model.CreateActivityRequest(day, "Edited", "12:00", null, null, null, null, null);
+        var activityRequest = new com.traveldna.backend.model.CreateActivityRequest(day, "Edited", "12:00", null, null, null, null, null, null);
         try (var executor = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
             var pending = new java.util.concurrent.atomic.AtomicReference<java.util.concurrent.Future<HttpResponse<String>>>();
             new org.springframework.transaction.support.TransactionTemplate(transactionManager).executeWithoutResult(status -> {
@@ -711,6 +711,194 @@ class TravelDnaApplicationTests {
     private String overlapJson(String date, String time, String duration, UUID excluded) {
         return "{\"date\":\"%s\",\"startTime\":\"%s\",\"durationMinutes\":%s,\"excludeActivityId\":%s}"
                 .formatted(date, time, duration, excluded == null ? "null" : "\"" + excluded + "\"");
+    }
+
+    private UUID locatedActivity(String path, String name, String time, String date) throws Exception {
+        var response = request("POST", path, withLocation(activityJson(date, name, time, ""), locationJson()));
+        assertThat(response.statusCode()).isEqualTo(201);
+        return UUID.fromString(tools.jackson.databind.json.JsonMapper.builder().build().readTree(response.body()).path("id").asText());
+    }
+
+    private String connectionJson(UUID target, String mode) {
+        return "{\"targetActivityId\":\"%s\",\"mode\":%s}".formatted(target, mode == null ? "null" : "\"" + mode + "\"");
+    }
+
+    private String withIncoming(String body, UUID source, String mode) {
+        return body.substring(0, body.length() - 1) + ",\"incomingConnection\":{\"sourceActivityId\":"
+                + (source == null ? "null" : "\"" + source + "\"") + ",\"mode\":"
+                + (mode == null ? "null" : "\"" + mode + "\"") + "}}";
+    }
+
+    private String predecessorJson(String date, String time, UUID excluded) {
+        return "{\"date\":\"%s\",\"startTime\":\"%s\",\"excludeActivityId\":%s}"
+                .formatted(date, time, excluded == null ? "null" : "\"" + excluded + "\"");
+    }
+
+    @Test
+    void incomingTravelPreviewFindsPreviousAcrossTimelinePagesAndHandlesTiesAndSelf() throws Exception {
+        var trip = activityTrip();
+        var path = "/api/trips/" + trip + "/activities";
+        assertThat(request("POST", path + "/previous-location", predecessorJson("2027-05-14", "09:00", null)).body())
+                .contains("\"previous\":null", "\"ambiguous\":false");
+        jdbc.update("""
+                insert into traveldna.activities(id, trip_id, activity_date, name, start_time)
+                select gen_random_uuid(), ?, '2027-05-14', 'No location ' || n, time '07:00'
+                from generate_series(1, 55) n
+                """, trip);
+        var first = locatedActivity(path, "Hotel", "08:00", "2027-05-14");
+        var preview = request("POST", path + "/previous-location", predecessorJson("2027-05-14", "09:00", null));
+        assertThat(preview.statusCode()).isEqualTo(200);
+        assertThat(preview.body()).contains(first.toString(), "Hotel").doesNotContain("No location");
+        assertThat(request("POST", path + "/previous-location", predecessorJson("2027-05-14", "09:00", first)).body())
+                .contains("\"previous\":null");
+        locatedActivity(path, "Other at same time", "08:00", "2027-05-14");
+        assertThat(request("POST", path + "/previous-location", predecessorJson("2027-05-14", "08:00", null)).body())
+                .contains("\"previous\":null", "\"ambiguous\":true");
+        var ids = jdbc.queryForList("select id from traveldna.activities where trip_id = ? and place_id is not null order by id", UUID.class, trip);
+        var tiedEdit = request("POST", path + "/previous-location", predecessorJson("2027-05-14", "08:00", ids.getLast()));
+        assertThat(tiedEdit.statusCode()).isEqualTo(200);
+        assertThat(tiedEdit.body()).contains(ids.getFirst().toString(), "\"ambiguous\":false").doesNotContain(ids.getLast().toString());
+    }
+
+    @Test
+    void incomingTravelSavesAtomicallyWithCreateEditMoveAndClearAndPreservesOmittedChoice() throws Exception {
+        var path = "/api/trips/" + activityTrip() + "/activities";
+        var first = locatedActivity(path, "Hotel", "08:00", "2027-05-14");
+        var body = withLocation(activityJson("2027-05-14", "Museum", "09:00", ""), locationJson());
+        var created = request("POST", path, withIncoming(body, first, "BUS"));
+        assertThat(created.statusCode()).isEqualTo(201);
+        var id = UUID.fromString(tools.jackson.databind.json.JsonMapper.builder().build().readTree(created.body()).path("id").asText());
+        assertThat(jdbc.queryForObject("select target_id from traveldna.activity_connections where source_id = ?", UUID.class, first)).isEqualTo(id);
+        assertThat(jdbc.queryForObject("select mode from traveldna.activity_connections where source_id = ?", String.class, first)).isEqualTo("BUS");
+        assertThat(request("PUT", path + "/" + id, withIncoming(body.replace("Museum", "Edited museum"), first, "CAR")).statusCode()).isEqualTo(200);
+        assertThat(request("PUT", path + "/" + id, body).statusCode()).isEqualTo(200);
+        assertThat(jdbc.queryForObject("select mode from traveldna.activity_connections where source_id = ?", String.class, first)).isEqualTo("CAR");
+        var preview = request("POST", path + "/previous-location", predecessorJson("2027-05-14", "09:00", id));
+        assertThat(preview.body()).contains("\"transportMode\":\"CAR\"", "\"targetActivityId\":\"" + id + "\"");
+        assertThat(request("PUT", path + "/" + id, withIncoming(body, first, null)).statusCode()).isEqualTo(200);
+        assertThat(jdbc.queryForObject("select count(*) from traveldna.activity_connections", Integer.class)).isZero();
+        var nextDaySource = locatedActivity(path, "Port", "08:00", "2027-05-15");
+        assertThat(request("PUT", path + "/" + id, withIncoming(body.replace("2027-05-14", "2027-05-15"), nextDaySource, "BOAT")).statusCode()).isEqualTo(200);
+        assertThat(jdbc.queryForObject("select target_id from traveldna.activity_connections where source_id = ?", UUID.class, nextDaySource)).isEqualTo(id);
+        assertThat(request("GET", path + "/map?date=2027-05-15", null).body()).contains("\"transportMode\":\"BOAT\"");
+    }
+
+    @Test
+    void incomingTravelRejectsStalePairWithoutSavingAnyPartOfActivity() throws Exception {
+        var trip = activityTrip();
+        var path = "/api/trips/" + trip + "/activities";
+        var first = locatedActivity(path, "Hotel", "08:00", "2027-05-14");
+        var body = withLocation(activityJson("2027-05-14", "Museum", "10:00", ""), locationJson());
+        var inserted = locatedActivity(path, "Inserted after preview", "09:00", "2027-05-14");
+        assertThat(request("POST", path, withIncoming(body, first, "BUS")).statusCode()).isEqualTo(409);
+        assertThat(jdbc.queryForObject("select count(*) from traveldna.activities where trip_id = ?", Integer.class, trip)).isEqualTo(2);
+        var id = locatedActivity(path, "Original", "10:00", "2027-05-14");
+        var original = request("GET", path + "/" + id, null).body();
+        assertThat(request("PUT", path + "/" + id, withIncoming(body, first, "BUS")).statusCode()).isEqualTo(409);
+        assertThat(request("GET", path + "/" + id, null).body()).isEqualTo(original);
+        assertThat(request("POST", path, withIncoming(body.replace("10:00", "08:00"), first, "BUS")).statusCode()).isEqualTo(409);
+        assertThat(request("POST", path, withIncoming(body, null, "BUS")).statusCode()).isEqualTo(400);
+        assertThat(request("POST", path, withIncoming(activityJson("2027-05-14", "No location", "11:00", ""), inserted, "BUS")).statusCode()).isEqualTo(400);
+        var other = locatedActivity("/api/trips/" + activityTrip() + "/activities", "Other trip", "09:00", "2027-05-14");
+        assertThat(request("POST", path, withIncoming(body.replace("10:00", "11:00"), other, "BUS")).statusCode()).isEqualTo(409);
+        assertThat(jdbc.queryForObject("select count(*) from traveldna.activity_connections", Integer.class)).isZero();
+    }
+
+    @Test
+    void incomingTravelPreviewValidatesTripDateTimeAndEditingOwnership() throws Exception {
+        var path = "/api/trips/" + activityTrip() + "/activities/previous-location";
+        for (var body : new String[]{"{}", predecessorJson("2027-05-13", "09:00", null), predecessorJson("2027-05-14", "24:00", null)}) {
+            assertThat(request("POST", path, body).statusCode()).isEqualTo(400);
+        }
+        var otherId = createActivity("/api/trips/" + activityTrip() + "/activities");
+        assertThat(request("POST", path, predecessorJson("2027-05-14", "09:00", otherId)).statusCode()).isEqualTo(404);
+        assertThat(request("POST", "/api/trips/" + UUID.randomUUID() + "/activities/previous-location", predecessorJson("2027-05-14", "09:00", null)).statusCode()).isEqualTo(404);
+    }
+
+    @Test
+    void activityConnectionSavesChangesClearsAndReadsWithMapProjection() throws Exception {
+        var path = "/api/trips/" + activityTrip() + "/activities";
+        var source = locatedActivity(path, "Hotel", "08:00", "2027-05-14");
+        request("POST", path, activityJson("2027-05-14", "No location", "08:30", ""));
+        var target = locatedActivity(path, "Museum", "09:00", "2027-05-14");
+        for (var mode : new String[]{"WALK", "CAR", "BUS", "FLIGHT", "BOAT"}) {
+            assertThat(request("PUT", path + "/" + source + "/connection", connectionJson(target, mode)).statusCode()).isEqualTo(204);
+            var map = request("GET", path + "/map?date=2027-05-14", null);
+            assertThat(map.statusCode()).isEqualTo(200);
+            assertThat(map.body()).contains("\"targetActivityId\":\"" + target + "\"", "\"transportMode\":\"" + mode + "\"");
+            assertThat(jdbc.queryForObject("select count(*) from traveldna.activity_connections", Integer.class)).isEqualTo(1);
+        }
+        assertThat(request("PUT", path + "/" + source + "/connection", connectionJson(target, null)).statusCode()).isEqualTo(204);
+        assertThat(request("PUT", path + "/" + source + "/connection", connectionJson(target, null)).statusCode()).isEqualTo(204);
+        assertThat(jdbc.queryForObject("select count(*) from traveldna.activity_connections", Integer.class)).isZero();
+    }
+
+    @Test
+    void activityConnectionRejectsNonAdjacentCrossDayCrossTripAndInvalidChoices() throws Exception {
+        var trip = activityTrip();
+        var path = "/api/trips/" + trip + "/activities";
+        var source = locatedActivity(path, "First", "08:00", "2027-05-14");
+        var target = locatedActivity(path, "Second", "09:00", "2027-05-14");
+        var last = locatedActivity(path, "Last", "10:00", "2027-05-14");
+        var otherDay = locatedActivity(path, "Other day", "09:00", "2027-05-15");
+        var otherTrip = locatedActivity("/api/trips/" + activityTrip() + "/activities", "Other trip", "09:00", "2027-05-14");
+        for (var invalid : new UUID[]{source, last, otherDay, otherTrip, UUID.randomUUID()}) {
+            assertThat(request("PUT", path + "/" + source + "/connection", connectionJson(invalid, "BUS")).statusCode()).isEqualTo(409);
+        }
+        for (var invalid : new String[]{"{}", "null", connectionJson(target, "TRAIN"), "{\"targetActivityId\":\"" + target + "\",\"mode\":1}"}) {
+            assertThat(request("PUT", path + "/" + source + "/connection", invalid).statusCode()).isEqualTo(400);
+        }
+        var noLocation = createActivity(path);
+        assertThat(request("PUT", path + "/" + noLocation + "/connection", connectionJson(target, "BUS")).statusCode()).isEqualTo(400);
+        assertThat(request("PUT", path + "/" + UUID.randomUUID() + "/connection", connectionJson(target, "BUS")).statusCode()).isEqualTo(404);
+        assertThat(request("PUT", "/api/trips/" + UUID.randomUUID() + "/activities/" + source + "/connection", connectionJson(target, "BUS")).statusCode()).isEqualTo(404);
+        assertThat(jdbc.queryForObject("select count(*) from traveldna.activity_connections", Integer.class)).isZero();
+        assertThatThrownBy(() -> jdbc.update("insert into traveldna.activity_connections(source_id, target_id, mode) values (?, ?, 'BUS')", source, source))
+                .isInstanceOf(DataIntegrityViolationException.class);
+    }
+
+    @Test
+    void activityConnectionRemainsBoundToPairAndCascadesWhenEitherEndpointOrTripIsDeleted() throws Exception {
+        var trip = activityTrip();
+        var path = "/api/trips/" + trip + "/activities";
+        var first = locatedActivity(path, "First", "08:00", "2027-05-14");
+        var second = locatedActivity(path, "Second", "09:00", "2027-05-14");
+        request("PUT", path + "/" + first + "/connection", connectionJson(second, "CAR"));
+        var inserted = locatedActivity(path, "Inserted", "08:30", "2027-05-14");
+        // A schedule change must never silently reassign an old mode to a different target.
+        assertThat(jdbc.queryForObject("select target_id from traveldna.activity_connections where source_id = ?", UUID.class, first)).isEqualTo(second);
+        assertThat(request("PUT", path + "/" + first + "/connection", connectionJson(second, "BUS")).statusCode()).isEqualTo(409);
+        assertThat(request("PUT", path + "/" + first + "/connection", connectionJson(inserted, "WALK")).statusCode()).isEqualTo(204);
+        assertThat(request("DELETE", path + "/" + inserted, null).statusCode()).isEqualTo(204);
+        assertThat(jdbc.queryForObject("select count(*) from traveldna.activity_connections", Integer.class)).isZero();
+        request("PUT", path + "/" + first + "/connection", connectionJson(second, "CAR"));
+        assertThat(request("DELETE", path + "/" + first, null).statusCode()).isEqualTo(204);
+        assertThat(jdbc.queryForObject("select count(*) from traveldna.activity_connections", Integer.class)).isZero();
+        var third = locatedActivity(path, "Third", "10:00", "2027-05-14");
+        request("PUT", path + "/" + second + "/connection", connectionJson(third, "BUS"));
+        assertThat(request("DELETE", "/api/trips/" + trip, null).statusCode()).isEqualTo(204);
+        assertThat(jdbc.queryForObject("select count(*) from traveldna.activity_connections", Integer.class)).isZero();
+    }
+
+    @Test
+    void activityConnectionValidatesAfterConcurrentScheduleChangeCommits() throws Exception {
+        var trip = activityTrip();
+        var path = "/api/trips/" + trip + "/activities";
+        var first = locatedActivity(path, "First", "08:00", "2027-05-14");
+        var second = locatedActivity(path, "Second", "09:00", "2027-05-14");
+        var last = locatedActivity(path, "Last", "10:00", "2027-05-14");
+        var pending = new java.util.concurrent.atomic.AtomicReference<java.util.concurrent.Future<HttpResponse<String>>>();
+        try (var executor = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+            new org.springframework.transaction.support.TransactionTemplate(transactionManager).executeWithoutResult(status -> {
+                jdbc.queryForObject("select id from traveldna.trips where id = ? for update", UUID.class, trip);
+                pending.set(executor.submit(() -> request("PUT", path + "/" + first + "/connection", connectionJson(second, "BUS"))));
+                org.awaitility.Awaitility.await().during(Duration.ofMillis(200)).atMost(Duration.ofSeconds(2))
+                        .untilAsserted(() -> assertThat(pending.get().isDone()).isFalse());
+                jdbc.update("update traveldna.activities set start_time = '08:30' where id = ?", last);
+            });
+            assertThat(pending.get().get(10, java.util.concurrent.TimeUnit.SECONDS).statusCode()).isEqualTo(409);
+        }
+        assertThat(jdbc.queryForObject("select count(*) from traveldna.activity_connections", Integer.class)).isZero();
     }
 
     @Test

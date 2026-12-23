@@ -9,6 +9,8 @@ import com.traveldna.backend.model.ActivityPage;
 import com.traveldna.backend.model.CreateActivityRequest;
 import com.traveldna.backend.model.ActivityOverlapRequest;
 import com.traveldna.backend.model.ActivityOverlaps;
+import com.traveldna.backend.model.ActivityPredecessor;
+import com.traveldna.backend.model.ActivityPredecessorRequest;
 
 import lombok.RequiredArgsConstructor;
 
@@ -31,28 +33,38 @@ import org.springframework.web.server.ResponseStatusException;
 public class ActivityService {
     private final TripRepository trips;
     private final ActivityRepository activities;
+    private final ActivityConnectionService connections;
 
     @Transactional
     public ActivityResponse create(UUID tripId, CreateActivityRequest request) {
         requireTripDay(tripId, request.date(), true);
+        connections.validateIncoming(tripId, null, request);
         var activity = new TripActivity(tripId, request.date(), request.name(), LocalTime.parse(request.startTime()), request.notes(),
                 request.durationMinutes(), request.category(), request.link());
         applyLocation(activity, request);
-        return ActivityResponse.from(activities.save(activity));
+        activities.save(activity);
+        if (request.incomingConnection() != null) {
+            activities.flush();
+            connections.applyIncoming(activity.getId(), request);
+        }
+        return ActivityResponse.from(activity);
     }
 
     @Transactional
     public ActivityResponse update(UUID tripId, UUID activityId, CreateActivityRequest request) {
         requireTripDay(tripId, request.date(), true);
         var activity = requireActivity(tripId, activityId);
+        connections.validateIncoming(tripId, activityId, request);
         activity.update(request.date(), request.name(), LocalTime.parse(request.startTime()), request.notes(),
                 request.durationMinutes(), request.category(), request.link());
         applyLocation(activity, request);
+        connections.applyIncoming(activityId, request);
         return ActivityResponse.from(activity);
     }
 
     @Transactional
     public void delete(UUID tripId, UUID activityId) {
+        trips.findForUpdate(tripId).orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Trip not found"));
         activities.delete(requireActivity(tripId, activityId));
     }
 
@@ -105,6 +117,14 @@ public class ActivityService {
         var matches = activities.findOverlaps(tripId, request.date().minusDays(1), end.toLocalDate(),
                 start, end, request.excludeActivityId());
         return new ActivityOverlaps(matches.stream().limit(5).map(ActivityOverlaps.Item::from).toList(), matches.size() > 5);
+    }
+
+    public ActivityPredecessor findPrevious(UUID tripId, ActivityPredecessorRequest request) {
+        requireTripDay(tripId, request.date(), false);
+        if (request.excludeActivityId() != null && !activities.existsByIdAndTripId(request.excludeActivityId(), tripId)) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Activity not found");
+        }
+        return connections.findPrevious(tripId, request.date(), LocalTime.parse(request.startTime()), request.excludeActivityId());
     }
 
     private void requireTripDay(UUID tripId, LocalDate date, boolean lockForWrite) {
