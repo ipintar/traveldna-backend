@@ -1,6 +1,7 @@
 package com.traveldna.backend.repository;
 
 import com.traveldna.backend.entity.TripActivity;
+import com.traveldna.backend.model.ActivityMapPoint;
 
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -32,6 +33,15 @@ public interface ActivityRepository extends JpaRepository<TripActivity, UUID> {
     Optional<TripActivity> findOneByIdAndTripId(UUID id, UUID tripId);
 
     Slice<TripActivity> findByTripIdAndDate(UUID tripId, LocalDate date, Pageable pageable);
+
+    // Read only marker fields, independently of timeline pagination and without a count query.
+    @Query("""
+            select a.id, a.name, a.startTime, a.durationMinutes, a.placeName, a.placeAddress,
+                a.placeLatitude, a.placeLongitude
+            from TripActivity a where a.tripId = :tripId and a.date = :date and a.placeId is not null
+            """)
+    Slice<ActivityMapPoint> findMapPoints(
+            @Param("tripId") UUID tripId, @Param("date") LocalDate date, Pageable pageable);
 
     // The date bound uses the existing trip/day index; durations cannot exceed one day.
     @Query(value = """

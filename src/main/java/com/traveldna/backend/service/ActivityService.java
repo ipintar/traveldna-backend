@@ -4,6 +4,7 @@ import com.traveldna.backend.entity.TripActivity;
 import com.traveldna.backend.repository.TripRepository;
 import com.traveldna.backend.repository.ActivityRepository;
 import com.traveldna.backend.model.ActivityResponse;
+import com.traveldna.backend.model.ActivityMapPage;
 import com.traveldna.backend.model.ActivityPage;
 import com.traveldna.backend.model.CreateActivityRequest;
 import com.traveldna.backend.model.ActivityOverlapRequest;
@@ -79,6 +80,17 @@ public class ActivityService {
         var slice = activities.findByTripIdAndDate(tripId, date,
                 PageRequest.of(pageable.getPageNumber(), pageable.getPageSize(), Sort.by("startTime", "id")));
         return new ActivityPage(slice.stream().map(ActivityResponse::from).toList(),
+                slice.getNumber(), slice.getSize(), slice.hasNext());
+    }
+
+    public ActivityMapPage findMap(UUID tripId, LocalDate date, Pageable pageable) {
+        if (pageable.getOffset() > Integer.MAX_VALUE) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Activity page offset is too large");
+        }
+        requireTripDay(tripId, date, false);
+        var slice = activities.findMapPoints(tripId, date,
+                PageRequest.of(pageable.getPageNumber(), pageable.getPageSize(), Sort.by("startTime", "id")));
+        return new ActivityMapPage(date, slice.getContent(),
                 slice.getNumber(), slice.getSize(), slice.hasNext());
     }
 

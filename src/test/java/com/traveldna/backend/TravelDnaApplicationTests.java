@@ -714,6 +714,45 @@ class TravelDnaApplicationTests {
     }
 
     @Test
+    void activityMapFiltersLocationsByTripDayAndPagesIndependentlyOfTimeline() throws Exception {
+        var trip = activityTrip();
+        var path = "/api/trips/" + trip + "/activities";
+        jdbc.update("""
+                insert into traveldna.activities(id, trip_id, activity_date, name, start_time)
+                select gen_random_uuid(), ?, '2027-05-14', 'No location ' || n, time '07:00'
+                from generate_series(1, 55) n
+                """, trip);
+        request("POST", path, withLocation(withActivityDetails(
+                activityJson("2027-05-14", "Morning museum", "09:00", "Private notes"), "60", "null"), locationJson()));
+        request("POST", path, withLocation(activityJson("2027-05-14", "Afternoon museum", "14:00", ""), locationJson()));
+        request("POST", path, withLocation(activityJson("2027-05-15", "Another day", "09:00", ""), locationJson()));
+        request("POST", "/api/trips/" + activityTrip() + "/activities",
+                withLocation(activityJson("2027-05-14", "Another trip", "09:00", ""), locationJson()));
+        var first = request("GET", path + "/map?date=2027-05-14&size=1&sort=name,desc", null);
+        assertThat(first.statusCode()).isEqualTo(200);
+        assertThat(first.body()).contains("Morning museum", "\"startTime\":\"09:00\"", "\"durationMinutes\":60", "Colosseum", "\"hasNext\":true")
+                .doesNotContain("Afternoon museum", "Another day", "Another trip", "No location", "Private notes", "placeId", "\"notes\"", "\"link\"");
+        var second = request("GET", path + "/map?date=2027-05-14&size=1&page=1", null);
+        assertThat(second.statusCode()).isEqualTo(200);
+        assertThat(second.body()).contains("Afternoon museum", "\"hasNext\":false").doesNotContain("Morning museum");
+        assertThat(request("GET", path + "/map?date=2027-05-16", null).body())
+                .contains("\"items\":[]", "\"hasNext\":false");
+    }
+
+    @Test
+    void activityMapValidatesDayTripAndOffsetAndClampsPageSize() throws Exception {
+        var path = "/api/trips/" + activityTrip() + "/activities/map";
+        assertThat(request("GET", path + "?date=2027-05-13", null).statusCode()).isEqualTo(400);
+        assertThat(request("GET", path + "?date=invalid", null).statusCode()).isEqualTo(400);
+        assertThat(request("GET", path, null).statusCode()).isEqualTo(400);
+        assertThat(request("GET", path + "?date=2027-05-14&page=2147483647&size=100", null).statusCode()).isEqualTo(400);
+        assertThat(request("GET", "/api/trips/" + UUID.randomUUID() + "/activities/map?date=2027-05-14", null).statusCode()).isEqualTo(404);
+        var bounded = request("GET", path + "?date=2027-05-14&size=100000", null);
+        assertThat(bounded.statusCode()).isEqualTo(200);
+        assertThat(bounded.body()).contains("\"size\":100");
+    }
+
+    @Test
     void overlapCheckUsesHalfOpenIntervalsAndExcludesSelfUnknownDurationAndOtherTrips() throws Exception {
         var path = "/api/trips/" + activityTrip() + "/activities";
         var created = request("POST", path, withActivityDetails(activityJson("2027-05-14", "Museum", "09:00", ""), "90", "null"));

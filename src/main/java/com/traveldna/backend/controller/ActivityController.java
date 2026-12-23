@@ -2,6 +2,7 @@ package com.traveldna.backend.controller;
 
 import com.traveldna.backend.model.CreateActivityRequest;
 import com.traveldna.backend.model.ActivityPage;
+import com.traveldna.backend.model.ActivityMapPage;
 import com.traveldna.backend.model.ActivityResponse;
 import com.traveldna.backend.model.ActivityOverlapRequest;
 import com.traveldna.backend.model.ActivityOverlaps;
@@ -64,5 +65,11 @@ public class ActivityController {
     @GetMapping("/{activityId}")
     ActivityResponse findById(@PathVariable UUID tripId, @PathVariable UUID activityId) {
         return service.findById(tripId, activityId);
+    }
+
+    @GetMapping("/map")
+    ActivityMapPage findMap(@PathVariable UUID tripId, @RequestParam LocalDate date,
+            @PageableDefault(size = 100) Pageable pageable) {
+        return service.findMap(tripId, date, pageable);
     }
 }
