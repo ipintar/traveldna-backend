@@ -1,5 +1,7 @@
 # TravelDNA Backend
 
+API requests now require Supabase user authentication. See [Supabase Auth and private trips](#supabase-auth-and-private-trips) before manual API testing. PostgreSQL remains local for this development step.
+
 Java REST API for the TravelDNA travel planning app. The companion Android/iOS application is maintained separately in [traveldna-mobile](https://github.com/ipintar/traveldna-mobile).
 
 ## Stack
@@ -66,7 +68,7 @@ Flyway owns schema changes; Hibernate uses ddl-auto=validate and open-in-view=fa
 }
 ```
 
-Responses add a generated UUID id. Names are stripped and must contain 1–120 characters. Dates are required ISO calendar dates and endDate must not precede startDate. Same-day and past trips are allowed. Database constraints also reject nulls, blank names, and reversed dates. Validation/malformed input returns 400 with application/problem+json. No authentication, ownership, or trip-list pagination is implemented. The server is configured for local development.
+Responses add a generated UUID id. Names are stripped and must contain 1–120 characters. Dates are required ISO calendar dates and endDate must not precede startDate. Same-day and past trips are allowed. Database constraints also reject nulls, blank names, and reversed dates. Validation/malformed input returns 400 with application/problem+json. Supabase authentication, ownership and trip-list pagination are described below. The server is configured for local development.
 
 ### Editing a trip
 
@@ -179,3 +181,41 @@ Activity POST/PUT optionally accepts `incomingConnection: { "sourceActivityId": 
 New activities do not yet have a stable UUID tie-breaker. If another located activity starts at exactly the requested time, the preview returns ambiguous=true and the form offers incoming travel after choosing another minute, or through Map after saving. Editing uses the existing UUID to resolve equal-time order. No migration beyond V7, dependency or version change is needed.
 
 Verification on JDK 25: `./mvnw.cmd '-Dtest=TravelDnaApplicationTests#incomingTravel*+activityConnection*+activityMap*+startsWithPostgresAndAppliesMigrations' verify` passed (11 targeted tests). These cover preview isolation/self-exclusion/ties/pagination, atomic create/edit/move/clear, omitted-field compatibility, rejection without partial saves, connection deletion/concurrency and V7. The full suite was not rerun. Restart the backend normally before running the updated mobile app.
+
+## Supabase Auth and private trips
+
+The API is a stateless Spring Security OAuth2 resource server. Spring Boot 4.2.0 manages Spring Security 7.2.0; no independent security version is pinned. All endpoints except `/actuator/health` require a user Bearer token. The decoder accepts the configured Supabase project's ES256/RS256 signing keys via its public JWKS endpoint, validates issuer/time/audience (`authenticated`), and requires a canonical UUID subject, the authenticated role and a non-anonymous user. Legacy HS256 tokens, publishable keys and service-role/secret keys are not user credentials for this API. Missing configuration fails closed; tokens are not accepted until the project URL is configured. Keys are cached/refreshed by the standard decoder, not downloaded on every request.
+
+`CurrentUser` reads the verified subject. `TripAccess` centralizes owned reads and locked writes, keeping permission checks consistent across trip, activity, map, connection, overlap and predecessor endpoints. Owners are never accepted from request bodies. Another user's resource returns 404; missing/invalid authentication returns 401. Place search also requires authentication. SQL filters by owner before returning/locking a trip. Activity/connection operations keep their parent-trip locking and transaction behavior. No local passwords or duplicate user profiles are stored.
+
+V8 adds owner_id and an owner/startDate/name/id index. Existing local rows remain unassigned and invisible. A NOT VALID owner check preserves those legacy rows while enforcing non-null owners for new inserts/updates; new trips always receive the token subject. After migration, adopt existing local test trips explicitly using the selected Supabase user UUID in your local database:
+
+```sql
+UPDATE traveldna.trips
+SET owner_id = '<YOUR-SUPABASE-USER-UUID>'::uuid
+WHERE owner_id IS NULL;
+```
+
+Run this only after checking the chosen account and local database. No adoption, database reset, `.env` overwrite or production migration was performed by the implementation.
+
+`GET /api/trips?page=0&size=20` now returns `{ "items": [], "page": 0, "size": 20, "hasNext": false, "totalElements": 0, "totalPages": 0 }`. It uses Pageable plus an owner-filtered Page/count query; size is capped at 100 and ordering is fixed to startDate/name/id. Activity/map paging contracts remain unchanged.
+
+### Configure Supabase for local development
+
+1. Create a development Supabase project. Its database is not used by this slice; retain the existing local PostgreSQL connection/volume.
+2. Enable Email/password sign-in in Authentication settings. Keep anonymous sign-ins disabled. Public registration is not part of this slice; test users can be created administratively without enabling signup.
+3. In Authentication > Signing Keys, use an active asymmetric key (ECC P-256/ES256, or RSA/RS256). If the project still issues legacy HS256 tokens, follow the dashboard's migration/rotation steps before testing and sign in again afterward. The backend deliberately does not accept a shared JWT secret.
+4. In Authentication > Users, add two test users with email/password and confirmed email (the dashboard's create-user/auto-confirm option). Keep passwords private. Copy the first user's UUID only if you want to adopt existing local trips.
+5. From the project's Connect/API settings, obtain the HTTPS project URL. Add **only this additional setting** to the backend's existing ignored `.env`, preserving every current database and Geoapify value:
+
+```properties
+SUPABASE_URL=https://YOUR-PROJECT.supabase.co
+```
+
+The backend needs no publishable key, service-role key, secret key or Supabase database password for JWT verification. Restart the backend normally to apply V8. Configure the mobile app with the same project URL and its `sb_publishable_...` key as documented in its README. No Render deployment or cloud database move is included.
+
+Sources: [Supabase signing keys](https://supabase.com/docs/guides/auth/signing-keys), [API key types](https://supabase.com/docs/guides/getting-started/api-keys), [Spring JWT resource server](https://docs.spring.io/spring-security/reference/servlet/oauth2/resource-server/jwt.html).
+
+Verification: JDK 25, `./mvnw.cmd '-Dtest=TravelDnaApplicationTests' verify` passed all 72 HTTP/persistence integration cases under real signed test JWTs, including two-user isolation and all nested routes. Production Supabase credentials were not used; live login/JWKS rotation and manual account-switch testing remain pending. A local JWT may remain valid until expiry after provider sign-out; refresh-token revocation and device credential cleanup do not constitute immediate JWT revocation. Registration/recovery, groups, realtime and deployment remain separate steps. No commit/push is authorized for this slice.
+
+Final verification: `./mvnw.cmd '-Dtest=TravelDnaApplicationTests#auth*,SecurityConfigurationTest' verify` passed all five selected tests (three auth integration cases plus two configuration tests) and packaged the backend. An initial repeat could not access the Docker named pipe; rerunning with the required Docker access passed against an isolated Testcontainers PostgreSQL database.

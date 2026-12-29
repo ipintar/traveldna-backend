@@ -22,6 +22,9 @@ public class Trip {
     @GeneratedValue(strategy = GenerationType.UUID)
     private UUID id;
 
+    @Column(name = "owner_id")
+    private UUID ownerId;
+
     @Column(nullable = false, length = 120)
     private String name;
 
@@ -31,7 +34,8 @@ public class Trip {
     @Column(name = "end_date", nullable = false)
     private LocalDate endDate;
 
-    public Trip(String name, LocalDate startDate, LocalDate endDate) {
+    public Trip(UUID ownerId, String name, LocalDate startDate, LocalDate endDate) {
+        this.ownerId = java.util.Objects.requireNonNull(ownerId);
         this.name = name;
         this.startDate = startDate;
         this.endDate = endDate;

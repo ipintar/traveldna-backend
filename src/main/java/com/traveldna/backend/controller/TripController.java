@@ -2,15 +2,17 @@ package com.traveldna.backend.controller;
 
 import com.traveldna.backend.model.TripResponse;
 import com.traveldna.backend.model.CreateTripRequest;
+import com.traveldna.backend.model.TripPage;
 import com.traveldna.backend.service.TripService;
 
 import lombok.RequiredArgsConstructor;
 
-import java.util.List;
 import java.util.UUID;
 
 import jakarta.validation.Valid;
 import org.springframework.http.HttpStatus;
+import org.springframework.data.domain.Pageable;
+import org.springframework.data.web.PageableDefault;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.DeleteMapping;
@@ -38,8 +40,8 @@ public class TripController {
     }
 
     @GetMapping
-    List<TripResponse> findAll() {
-        return service.findAll();
+    TripPage findAll(@PageableDefault(size = 20) Pageable pageable) {
+        return service.findAll(pageable);
     }
 
     @PutMapping("/{id}")

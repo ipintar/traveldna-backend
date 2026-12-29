@@ -21,14 +21,14 @@ import org.springframework.web.server.ResponseStatusException;
 @RequiredArgsConstructor
 @Service
 public class ActivityConnectionService {
-    private final TripRepository trips;
+    private final TripAccess access;
     private final ActivityRepository activities;
     private final ActivityConnectionRepository connections;
 
     @Transactional
     public void update(UUID tripId, UUID sourceId, ActivityConnectionRequest request) {
         // The same parent lock serializes schedule changes, deletion and connection validation.
-        trips.findForUpdate(tripId).orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Trip not found"));
+        access.require(tripId, true);
         var source = activities.findOneByIdAndTripId(sourceId, tripId).orElseThrow(
                 () -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Activity not found"));
         if (source.getPlaceId() == null) {

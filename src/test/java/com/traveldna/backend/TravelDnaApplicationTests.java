@@ -22,7 +22,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-@Import(TestcontainersConfiguration.class)
+@Import({TestcontainersConfiguration.class, TestAuthConfiguration.class})
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = "geoapify.api-key=")
 class TravelDnaApplicationTests {
     @Value("${local.server.port}")
@@ -45,8 +45,73 @@ class TravelDnaApplicationTests {
 
     @BeforeEach
     void clearTrips() {
+        var token = TestAuthConfiguration.token(TestAuthConfiguration.USER);
+        try {
+            var jwt = new TestAuthConfiguration().testDecoder().decode(token);
+            org.springframework.security.core.context.SecurityContextHolder.getContext().setAuthentication(
+                    new org.springframework.security.oauth2.server.resource.authentication.JwtAuthenticationToken(jwt, java.util.List.of()));
+        } catch (Exception failure) { throw new IllegalStateException(failure); }
         jdbc.update("delete from traveldna.activities");
         jdbc.update("delete from traveldna.trips");
+    }
+
+    @org.junit.jupiter.api.AfterEach
+    void clearAuthentication() {
+        org.springframework.security.core.context.SecurityContextHolder.clearContext();
+    }
+
+    @Test
+    void authRejectsMissingInvalidExpiredForeignIssuerAndWrongAudienceTokens() throws Exception {
+        for (String token : new String[]{null, "invalid", TestAuthConfiguration.token("not-a-uuid", TestAuthConfiguration.ISSUER,
+                "authenticated", java.time.Instant.now().plusSeconds(600)),
+                TestAuthConfiguration.token(TestAuthConfiguration.USER.toString(), "https://foreign.example/auth/v1", "authenticated", java.time.Instant.now().plusSeconds(600)),
+                TestAuthConfiguration.token(TestAuthConfiguration.USER.toString(), TestAuthConfiguration.ISSUER, "other", java.time.Instant.now().plusSeconds(600)),
+                TestAuthConfiguration.token(TestAuthConfiguration.USER.toString(), TestAuthConfiguration.ISSUER, "authenticated", java.time.Instant.now().minusSeconds(120))}) {
+            assertThat(requestAs(token, "GET", "/api/trips", null).statusCode()).isEqualTo(401);
+        }
+        assertThat(requestAs(null, "GET", "/api/places/search?query=Rome", null).statusCode()).isEqualTo(401);
+        assertThat(requestAs(null, "GET", "/actuator/health", null).statusCode()).isEqualTo(200);
+    }
+
+    @Test
+    void authPrivateTripAndAllNestedRoutesAreIsolatedFromAnotherUser() throws Exception {
+        var trip = activityTrip();
+        var path = "/api/trips/" + trip;
+        var activity = locatedActivity(path + "/activities", "Private museum", "09:00", "2027-05-14");
+        var otherToken = TestAuthConfiguration.token(TestAuthConfiguration.OTHER);
+        var list = requestAs(otherToken, "GET", "/api/trips", null);
+        assertThat(list.statusCode()).isEqualTo(200);
+        assertThat(list.body()).contains("\"items\":[]", "\"totalElements\":0").doesNotContain(trip.toString());
+        for (var url : new String[]{path, path + "/activities?date=2027-05-14", path + "/activities/" + activity,
+                path + "/activities/map?date=2027-05-14"}) {
+            assertThat(requestAs(otherToken, "GET", url, null).statusCode()).as(url).isEqualTo(404);
+        }
+        assertThat(requestAs(otherToken, "PUT", path, tripJson("Stolen", "2027-05-14", "2027-05-16")).statusCode()).isEqualTo(404);
+        assertThat(requestAs(otherToken, "DELETE", path, null).statusCode()).isEqualTo(404);
+        var draft = activityJson("2027-05-14", "Stolen", "10:00", "");
+        assertThat(requestAs(otherToken, "POST", path + "/activities", draft).statusCode()).isEqualTo(404);
+        assertThat(requestAs(otherToken, "PUT", path + "/activities/" + activity, draft).statusCode()).isEqualTo(404);
+        assertThat(requestAs(otherToken, "DELETE", path + "/activities/" + activity, null).statusCode()).isEqualTo(404);
+        assertThat(requestAs(otherToken, "PUT", path + "/activities/" + activity + "/connection", connectionJson(activity, "BUS")).statusCode()).isEqualTo(404);
+        assertThat(requestAs(otherToken, "POST", path + "/activities/overlaps", overlapJson("2027-05-14", "09:00", "60", null)).statusCode()).isEqualTo(404);
+        assertThat(requestAs(otherToken, "POST", path + "/activities/previous-location", predecessorJson("2027-05-14", "10:00", null)).statusCode()).isEqualTo(404);
+        assertThat(request("GET", path + "/activities/" + activity, null).body()).contains("Private museum");
+    }
+
+    @Test
+    void authAssignsOwnerFromTokenAndPagesOnlyOwnedTrips() throws Exception {
+        var body = tripJson("Owned", "2027-05-14", "2027-05-16");
+        var forged = body.substring(0, body.length() - 1) + ",\"ownerId\":\"" + TestAuthConfiguration.OTHER + "\"}";
+        var created = request("POST", "/api/trips", forged);
+        assertThat(created.statusCode()).isEqualTo(201);
+        assertThat(jdbc.queryForObject("select owner_id from traveldna.trips", UUID.class)).isEqualTo(TestAuthConfiguration.USER);
+        request("POST", "/api/trips", body.replace("Owned", "Second"));
+        requestAs(TestAuthConfiguration.token(TestAuthConfiguration.OTHER), "POST", "/api/trips", body.replace("Owned", "Other owner"));
+        var first = request("GET", "/api/trips?size=1", null);
+        assertThat(first.body()).contains("\"totalElements\":2", "\"totalPages\":2", "\"hasNext\":true").doesNotContain("Other owner");
+        var next = request("GET", "/api/trips?size=1&page=1", null);
+        assertThat(next.body()).contains("\"hasNext\":false");
+        assertThat(request("GET", "/api/trips?page=2147483647&size=100", null).statusCode()).isEqualTo(400);
     }
 
     @Test
@@ -68,7 +133,7 @@ class TravelDnaApplicationTests {
 
     @Test
     void returnsEmptyListAndOrdersTripsByStartDateThenName() throws Exception {
-        assertThat(request("GET", "/api/trips", null).body()).isEqualTo("[]");
+        assertThat(request("GET", "/api/trips", null).body()).contains("\"items\":[]");
         assertThat(request("POST", "/api/trips", """
                 {"name":"Later","startDate":"2027-06-01","endDate":"2027-06-03"}
                 """).statusCode()).isEqualTo(201);
@@ -127,9 +192,14 @@ class TravelDnaApplicationTests {
     }
 
     private HttpResponse<String> request(String method, String path, String body) throws Exception {
+        return requestAs(TestAuthConfiguration.token(TestAuthConfiguration.USER), method, path, body);
+    }
+
+    private HttpResponse<String> requestAs(String token, String method, String path, String body) throws Exception {
         try (var client = HttpClient.newHttpClient()) {
             var builder = HttpRequest.newBuilder(URI.create("http://localhost:" + port + path))
                     .timeout(Duration.ofSeconds(10));
+            if (token != null) builder.header("Authorization", "Bearer " + token);
             if (body == null) {
                 builder.method(method, HttpRequest.BodyPublishers.noBody());
             } else {
@@ -146,7 +216,7 @@ class TravelDnaApplicationTests {
         assertThat(jdbc.queryForObject(
                 "select count(*) from information_schema.schemata where schema_name = 'traveldna'",
                 Integer.class)).isEqualTo(1);
-        assertThat(flyway.info().current().getVersion().getVersion()).isEqualTo("7");
+        assertThat(flyway.info().current().getVersion().getVersion()).isEqualTo("8");
         assertThat(flyway.info().pending()).isEmpty();
         assertThat(flyway.migrate().migrationsExecuted).isZero();
     }
@@ -413,7 +483,7 @@ class TravelDnaApplicationTests {
         var activityRequest = new com.traveldna.backend.model.CreateActivityRequest(day, "Last day", "09:00", null, null, null, null, null, null);
         var tripRequest = new com.traveldna.backend.model.CreateTripRequest("Shortened",
                 java.time.LocalDate.parse("2027-05-14"), java.time.LocalDate.parse("2027-05-15"));
-        try (var executor = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+        try (var executor = new org.springframework.security.concurrent.DelegatingSecurityContextExecutorService(java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor())) {
             var pending = new java.util.concurrent.atomic.AtomicReference<java.util.concurrent.Future<HttpResponse<String>>>();
             new org.springframework.transaction.support.TransactionTemplate(transactionManager).executeWithoutResult(status -> {
                 if (scenario.startsWith("trip-first")) {
@@ -446,7 +516,7 @@ class TravelDnaApplicationTests {
         assertThat(response.statusCode()).isEqualTo(204);
         assertThat(response.body()).isEmpty();
         assertThat(request("GET", "/api/trips/" + id, null).statusCode()).isEqualTo(404);
-        assertThat(request("GET", "/api/trips", null).body()).isEqualTo("[]");
+        assertThat(request("GET", "/api/trips", null).body()).contains("\"items\":[]");
         assertThat(request("DELETE", "/api/trips/" + id, null).statusCode()).isEqualTo(404);
         assertThat(request("DELETE", "/api/trips/" + UUID.randomUUID(), null).statusCode()).isEqualTo(404);
         assertThat(request("DELETE", "/api/trips/invalid", null).statusCode()).isEqualTo(400);
@@ -491,7 +561,7 @@ class TravelDnaApplicationTests {
         var day = java.time.LocalDate.parse("2027-05-14");
         var tripRequest = new com.traveldna.backend.model.CreateTripRequest("Edited", day, day.plusDays(2));
         var activityRequest = new com.traveldna.backend.model.CreateActivityRequest(day, "Edited", "12:00", null, null, null, null, null, null);
-        try (var executor = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+        try (var executor = new org.springframework.security.concurrent.DelegatingSecurityContextExecutorService(java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor())) {
             var pending = new java.util.concurrent.atomic.AtomicReference<java.util.concurrent.Future<HttpResponse<String>>>();
             new org.springframework.transaction.support.TransactionTemplate(transactionManager).executeWithoutResult(status -> {
                 if (scenario.startsWith("delete-first")) {
@@ -888,7 +958,7 @@ class TravelDnaApplicationTests {
         var second = locatedActivity(path, "Second", "09:00", "2027-05-14");
         var last = locatedActivity(path, "Last", "10:00", "2027-05-14");
         var pending = new java.util.concurrent.atomic.AtomicReference<java.util.concurrent.Future<HttpResponse<String>>>();
-        try (var executor = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+        try (var executor = new org.springframework.security.concurrent.DelegatingSecurityContextExecutorService(java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor())) {
             new org.springframework.transaction.support.TransactionTemplate(transactionManager).executeWithoutResult(status -> {
                 jdbc.queryForObject("select id from traveldna.trips where id = ? for update", UUID.class, trip);
                 pending.set(executor.submit(() -> request("PUT", path + "/" + first + "/connection", connectionJson(second, "BUS"))));

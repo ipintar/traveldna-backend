@@ -1,7 +1,6 @@
 package com.traveldna.backend.service;
 
 import com.traveldna.backend.entity.TripActivity;
-import com.traveldna.backend.repository.TripRepository;
 import com.traveldna.backend.repository.ActivityRepository;
 import com.traveldna.backend.model.ActivityResponse;
 import com.traveldna.backend.model.ActivityMapPage;
@@ -31,7 +30,7 @@ import org.springframework.web.server.ResponseStatusException;
 @Service
 @Transactional(readOnly = true)
 public class ActivityService {
-    private final TripRepository trips;
+    private final TripAccess access;
     private final ActivityRepository activities;
     private final ActivityConnectionService connections;
 
@@ -64,7 +63,7 @@ public class ActivityService {
 
     @Transactional
     public void delete(UUID tripId, UUID activityId) {
-        trips.findForUpdate(tripId).orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Trip not found"));
+        access.require(tripId, true);
         activities.delete(requireActivity(tripId, activityId));
     }
 
@@ -80,6 +79,7 @@ public class ActivityService {
     }
 
     public ActivityResponse findById(UUID tripId, UUID activityId) {
+        access.require(tripId, false);
         return activities.findOneByIdAndTripId(activityId, tripId).map(ActivityResponse::from).orElseThrow(
                 () -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Activity not found"));
     }
@@ -128,8 +128,7 @@ public class ActivityService {
     }
 
     private void requireTripDay(UUID tripId, LocalDate date, boolean lockForWrite) {
-        var trip = (lockForWrite ? trips.findForUpdate(tripId) : trips.findById(tripId)).orElseThrow(
-                () -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Trip not found"));
+        var trip = access.require(tripId, lockForWrite);
         if (date.isBefore(trip.getStartDate()) || date.isAfter(trip.getEndDate())) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Activity date must be within the trip");
         }
