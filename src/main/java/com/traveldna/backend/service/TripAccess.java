@@ -15,8 +15,13 @@ public class TripAccess {
     private final TripRepository trips;
     private final CurrentUser user;
 
-    public Trip require(UUID id, boolean forUpdate) {
-        return (forUpdate ? trips.findOwnedForUpdate(id, user.id()) : trips.findByIdAndOwnerId(id, user.id()))
+    public Trip requireOwnerForUpdate(UUID id) {
+        return trips.findOwnedForUpdate(id, user.id())
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Trip not found"));
+    }
+
+    public Trip requireReadable(UUID id) {
+        return trips.findReadable(id, user.id())
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Trip not found"));
     }
 }

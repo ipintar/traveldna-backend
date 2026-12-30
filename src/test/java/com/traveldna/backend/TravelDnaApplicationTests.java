@@ -216,7 +216,7 @@ class TravelDnaApplicationTests {
         assertThat(jdbc.queryForObject(
                 "select count(*) from information_schema.schemata where schema_name = 'traveldna'",
                 Integer.class)).isEqualTo(1);
-        assertThat(flyway.info().current().getVersion().getVersion()).isEqualTo("8");
+        assertThat(flyway.info().current().getVersion().getVersion()).isEqualTo("9");
         assertThat(flyway.info().pending()).isEmpty();
         assertThat(flyway.migrate().migrationsExecuted).isZero();
     }
@@ -1257,6 +1257,157 @@ class TravelDnaApplicationTests {
     private String duplicateTripJson(String name, String startDate) {
         return "{\"name\":\"%s\",\"startDate\":\"%s\"}".formatted(name, startDate);
     }
+
+    @Test
+    void sharingViewerCanReadAllTripDataButCannotMutateDuplicateOrShareIt() throws Exception {
+        var trip = activityTrip();
+        var path = "/api/trips/" + trip;
+        var first = locatedActivity(path + "/activities", "Hotel", "08:00", "2027-05-14");
+        var next = locatedActivity(path + "/activities", "Museum", "09:00", "2027-05-14");
+        request("PUT", path + "/activities/" + first + "/connection", connectionJson(next, "BUS"));
+        var viewer = TestAuthConfiguration.token(TestAuthConfiguration.OTHER);
+        var code = sharingCode(trip);
+        assertThat(requestAs(viewer, "POST", "/api/trip-invitations/accept", joinJson(code)).body()).contains("\"access\":\"VIEWER\"");
+        for (var read : new String[]{path, path + "/activities?date=2027-05-14", path + "/activities/" + first,
+                path + "/activities/map?date=2027-05-14"}) assertThat(requestAs(viewer, "GET", read, null).statusCode()).isEqualTo(200);
+        assertThat(requestAs(viewer, "POST", path + "/activities/overlaps", overlapJson("2027-05-14", "09:00", "60", null)).statusCode()).isEqualTo(200);
+        assertThat(requestAs(viewer, "POST", path + "/activities/previous-location", predecessorJson("2027-05-14", "10:00", null)).statusCode()).isEqualTo(200);
+        assertThat(requestAs(viewer, "PUT", path, tripJson("Changed", "2027-05-14", "2027-05-16")).statusCode()).isEqualTo(404);
+        assertThat(requestAs(viewer, "DELETE", path, null).statusCode()).isEqualTo(404);
+        assertThat(requestAs(viewer, "POST", path + "/duplicate", duplicateTripJson("Stolen", "2028-01-01")).statusCode()).isEqualTo(404);
+        var activity = activityJson("2027-05-14", "Changed", "10:00", "");
+        assertThat(requestAs(viewer, "POST", path + "/activities", activity).statusCode()).isEqualTo(404);
+        assertThat(requestAs(viewer, "PUT", path + "/activities/" + first, activity).statusCode()).isEqualTo(404);
+        assertThat(requestAs(viewer, "DELETE", path + "/activities/" + first, null).statusCode()).isEqualTo(404);
+        assertThat(requestAs(viewer, "PUT", path + "/activities/" + first + "/connection", connectionJson(next, "CAR")).statusCode()).isEqualTo(404);
+        assertThat(requestAs(viewer, "POST", path + "/invitation", null).statusCode()).isEqualTo(404);
+        assertThat(requestAs(viewer, "DELETE", path + "/sharing", null).statusCode()).isEqualTo(404);
+        assertThat(request("GET", path, null).body()).contains("Activity trip", "\"access\":\"OWNER\"");
+        assertThat(jdbc.queryForObject("select count(*) from traveldna.activities", Integer.class)).isEqualTo(2);
+    }
+
+    @Test
+    void sharingInvitationRotatesExpiresAndStoresOnlyItsHash() throws Exception {
+        var trip = activityTrip();
+        var first = sharingCode(trip);
+        var latest = sharingCode(trip);
+        var viewer = TestAuthConfiguration.token(TestAuthConfiguration.OTHER);
+        assertThat(first).hasSize(43).isNotEqualTo(latest);
+        assertThat(jdbc.queryForObject("select count(*) from traveldna.trip_invitations", Integer.class)).isEqualTo(1);
+        assertThat(jdbc.queryForObject("select token_hash from traveldna.trip_invitations", String.class)).hasSize(64).isNotEqualTo(latest);
+        assertThat(jdbc.queryForObject("select expires_at between now() + interval '6 days' and now() + interval '8 days' from traveldna.trip_invitations", Boolean.class)).isTrue();
+        assertThat(requestAs(viewer, "POST", "/api/trip-invitations/accept", joinJson(first)).statusCode()).isEqualTo(404);
+        jdbc.update("update traveldna.trip_invitations set expires_at = now() - interval '1 minute'");
+        assertThat(requestAs(viewer, "POST", "/api/trip-invitations/accept", joinJson(latest)).statusCode()).isEqualTo(404);
+        assertThat(jdbc.queryForObject("select count(*) from traveldna.trip_members", Integer.class)).isZero();
+    }
+
+    @Test
+    void sharingAcceptanceIsSingleUseAndIdempotentForItsRecipientUnderConcurrency() throws Exception {
+        var trip = activityTrip();
+        var code = sharingCode(trip);
+        var viewer = TestAuthConfiguration.token(TestAuthConfiguration.OTHER);
+        var third = TestAuthConfiguration.token(UUID.fromString("33333333-3333-4333-8333-333333333333"));
+        try (var executor = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+            var one = executor.submit(() -> requestAs(viewer, "POST", "/api/trip-invitations/accept", joinJson(code)));
+            var two = executor.submit(() -> requestAs(third, "POST", "/api/trip-invitations/accept", joinJson(code)));
+            var a = one.get(10, java.util.concurrent.TimeUnit.SECONDS);
+            var b = two.get(10, java.util.concurrent.TimeUnit.SECONDS);
+            assertThat(java.util.List.of(a.statusCode(), b.statusCode())).containsExactlyInAnyOrder(200, 404);
+            var winner = a.statusCode() == 200 ? viewer : third;
+            jdbc.update("update traveldna.trip_invitations set expires_at = now() - interval '1 minute'");
+            assertThat(requestAs(winner, "POST", "/api/trip-invitations/accept", joinJson(code)).statusCode()).isEqualTo(200);
+        }
+        assertThat(jdbc.queryForObject("select count(*) from traveldna.trip_members", Integer.class)).isEqualTo(1);
+    }
+
+    @Test
+    void sharingStopRevokesAllMembersAndCodesIncludingWaitingAcceptance() throws Exception {
+        var trip = activityTrip();
+        var viewer = TestAuthConfiguration.token(TestAuthConfiguration.OTHER);
+        var used = sharingCode(trip);
+        assertThat(requestAs(viewer, "POST", "/api/trip-invitations/accept", joinJson(used)).statusCode()).isEqualTo(200);
+        var active = sharingCode(trip);
+        var pending = new java.util.concurrent.atomic.AtomicReference<java.util.concurrent.Future<HttpResponse<String>>>();
+        try (var executor = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+            new org.springframework.transaction.support.TransactionTemplate(transactionManager).executeWithoutResult(status -> {
+                jdbc.queryForObject("select id from traveldna.trips where id = ? for update", UUID.class, trip);
+                pending.set(executor.submit(() -> requestAs(TestAuthConfiguration.token(UUID.fromString("33333333-3333-4333-8333-333333333333")),
+                        "POST", "/api/trip-invitations/accept", joinJson(active))));
+                awaitTripLockWait();
+                jdbc.update("delete from traveldna.trip_invitations where trip_id = ?", trip);
+                jdbc.update("delete from traveldna.trip_members where trip_id = ?", trip);
+            });
+            assertThat(pending.get().get(10, java.util.concurrent.TimeUnit.SECONDS).statusCode()).isEqualTo(404);
+        }
+        assertThat(requestAs(viewer, "GET", "/api/trips/" + trip, null).statusCode()).isEqualTo(404);
+        assertThat(requestAs(viewer, "GET", "/api/trips/" + trip + "/activities?date=2027-05-14", null).statusCode()).isEqualTo(404);
+        assertThat(requestAs(viewer, "GET", "/api/trips/" + trip + "/activities/map?date=2027-05-14", null).statusCode()).isEqualTo(404);
+        assertThat(requestAs(viewer, "POST", "/api/trip-invitations/accept", joinJson(used)).statusCode()).isEqualTo(404);
+        assertThat(requestAs(viewer, "GET", "/api/trips?scope=SHARED", null).body()).contains("\"totalElements\":0");
+        var again = sharingCode(trip);
+        assertThat(requestAs(viewer, "POST", "/api/trip-invitations/accept", joinJson(again)).statusCode()).isEqualTo(200);
+        assertThat(request("DELETE", "/api/trips/" + trip + "/sharing", null).statusCode()).isEqualTo(204);
+        assertThat(request("DELETE", "/api/trips/" + trip + "/sharing", null).statusCode()).isEqualTo(204);
+        assertThat(requestAs(viewer, "GET", "/api/trips/" + trip, null).statusCode()).isEqualTo(404);
+    }
+
+    @Test
+    void sharingListsArePaginatedPrivateAndSeparateFromOwnedTrips() throws Exception {
+        var viewer = TestAuthConfiguration.token(TestAuthConfiguration.OTHER);
+        for (int i = 0; i < 3; i++) {
+            var trip = activityTrip();
+            assertThat(requestAs(viewer, "POST", "/api/trip-invitations/accept", joinJson(sharingCode(trip))).statusCode()).isEqualTo(200);
+        }
+        requestAs(viewer, "POST", "/api/trips", tripJson("Viewer own trip", "2028-01-01", "2028-01-02"));
+        var shared = requestAs(viewer, "GET", "/api/trips?scope=SHARED&size=1", null);
+        assertThat(shared.statusCode()).isEqualTo(200);
+        assertThat(shared.body()).contains("\"totalElements\":3", "\"totalPages\":3", "\"hasNext\":true", "\"access\":\"VIEWER\"")
+                .doesNotContain("Viewer own trip");
+        assertThat(requestAs(viewer, "GET", "/api/trips?scope=SHARED&size=1&page=2", null).body()).contains("\"hasNext\":false");
+        assertThat(requestAs(viewer, "GET", "/api/trips", null).body()).contains("Viewer own trip", "\"totalElements\":1").doesNotContain("Activity trip");
+        assertThat(request("GET", "/api/trips?scope=SHARED", null).body()).contains("\"totalElements\":0");
+        assertThat(request("GET", "/api/trips?scope=INVALID", null).statusCode()).isEqualTo(400);
+    }
+
+    @Test
+    void sharingValidatesAuthenticationAndCodeWithoutAllowingOwnerOrRoleForgery() throws Exception {
+        var trip = activityTrip();
+        var code = sharingCode(trip);
+        assertThat(requestAs(null, "POST", "/api/trips/" + trip + "/invitation", null).statusCode()).isEqualTo(401);
+        assertThat(requestAs(null, "POST", "/api/trip-invitations/accept", joinJson(code)).statusCode()).isEqualTo(401);
+        assertThat(requestAs(null, "DELETE", "/api/trips/" + trip + "/sharing", null).statusCode()).isEqualTo(401);
+        assertThat(request("POST", "/api/trip-invitations/accept", joinJson(code)).statusCode()).isEqualTo(400);
+        var viewer = TestAuthConfiguration.token(TestAuthConfiguration.OTHER);
+        for (var invalid : new String[]{"{}", "null", joinJson("short"), joinJson("!".repeat(43))})
+            assertThat(requestAs(viewer, "POST", "/api/trip-invitations/accept", invalid).statusCode()).isEqualTo(400);
+        var forged = "{\"code\":\"" + code + "\",\"role\":\"OWNER\",\"userId\":\"" + TestAuthConfiguration.USER + "\"}";
+        assertThat(requestAs(viewer, "POST", "/api/trip-invitations/accept", forged).body()).contains("\"access\":\"VIEWER\"");
+        assertThat(jdbc.queryForObject("select user_id from traveldna.trip_members", UUID.class)).isEqualTo(TestAuthConfiguration.OTHER);
+    }
+
+    @Test
+    void sharingDoesNotCopyMembershipAndCascadesWhenTripIsDeleted() throws Exception {
+        var trip = activityTrip();
+        var viewer = TestAuthConfiguration.token(TestAuthConfiguration.OTHER);
+        requestAs(viewer, "POST", "/api/trip-invitations/accept", joinJson(sharingCode(trip)));
+        var copy = request("POST", "/api/trips/" + trip + "/duplicate", duplicateTripJson("Private copy", "2028-01-01"));
+        var copyPath = URI.create(copy.headers().firstValue("Location").orElseThrow()).getPath();
+        assertThat(requestAs(viewer, "GET", copyPath, null).statusCode()).isEqualTo(404);
+        assertThat(jdbc.queryForObject("select count(*) from traveldna.trip_members", Integer.class)).isEqualTo(1);
+        assertThat(jdbc.queryForObject("select count(*) from traveldna.trip_invitations", Integer.class)).isEqualTo(1);
+        request("DELETE", "/api/trips/" + trip, null);
+        assertThat(jdbc.queryForObject("select count(*) from traveldna.trip_members", Integer.class)).isZero();
+        assertThat(jdbc.queryForObject("select count(*) from traveldna.trip_invitations", Integer.class)).isZero();
+    }
+
+    private String sharingCode(UUID trip) throws Exception {
+        var result = request("POST", "/api/trips/" + trip + "/invitation", null);
+        assertThat(result.statusCode()).isEqualTo(201);
+        return tools.jackson.databind.json.JsonMapper.builder().build().readTree(result.body()).get("code").asString();
+    }
+
+    private String joinJson(String code) { return "{\"code\":\"" + code + "\"}"; }
 
     private void awaitTripLockWait() {
         var deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();

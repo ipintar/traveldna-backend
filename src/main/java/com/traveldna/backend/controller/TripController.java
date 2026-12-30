@@ -4,6 +4,8 @@ import com.traveldna.backend.model.TripResponse;
 import com.traveldna.backend.model.CreateTripRequest;
 import com.traveldna.backend.model.TripPage;
 import com.traveldna.backend.model.DuplicateTripRequest;
+import com.traveldna.backend.model.TripScope;
+import org.springframework.web.bind.annotation.RequestParam;
 import com.traveldna.backend.service.TripService;
 
 import lombok.RequiredArgsConstructor;
@@ -41,8 +43,9 @@ public class TripController {
     }
 
     @GetMapping
-    TripPage findAll(@PageableDefault(size = 20) Pageable pageable) {
-        return service.findAll(pageable);
+    TripPage findAll(@PageableDefault(size = 20) Pageable pageable,
+            @RequestParam(defaultValue = "OWNED") TripScope scope) {
+        return service.findAll(pageable, scope);
     }
 
     @PostMapping("/{id}/duplicate")

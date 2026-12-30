@@ -18,10 +18,26 @@ public interface TripRepository extends JpaRepository<Trip, UUID> {
 
     Page<Trip> findByOwnerId(UUID ownerId, Pageable pageable);
 
+    @Query(value = """
+            select t.* from traveldna.trips t
+            where t.id = :id and (t.owner_id = :userId or exists (
+                select 1 from traveldna.trip_members m where m.trip_id = t.id and m.user_id = :userId))
+            """, nativeQuery = true)
+    Optional<Trip> findReadable(@Param("id") UUID id, @Param("userId") UUID userId);
+
+    @Query(value = """
+            select t.* from traveldna.trips t join traveldna.trip_members m on m.trip_id = t.id
+            where m.user_id = :userId and t.owner_id <> :userId order by t.start_date, t.name, t.id
+            """, countQuery = """
+            select count(*) from traveldna.trips t join traveldna.trip_members m on m.trip_id = t.id
+            where m.user_id = :userId and t.owner_id <> :userId
+            """, nativeQuery = true)
+    Page<Trip> findShared(@Param("userId") UUID userId, Pageable pageable);
+
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("select t from Trip t where t.id = :id and t.ownerId = :ownerId")
     Optional<Trip> findOwnedForUpdate(@Param("id") UUID id, @Param("ownerId") UUID ownerId);
-    // Trip date changes and activity writes must validate against the same locked range.
+    // Invitation acceptance takes this lock only after resolving a code; owner writes use findOwnedForUpdate.
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("select t from Trip t where t.id = :id")
     Optional<Trip> findForUpdate(@Param("id") UUID id);

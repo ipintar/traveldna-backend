@@ -9,6 +9,8 @@ import com.traveldna.backend.model.TripPage;
 import com.traveldna.backend.security.CurrentUser;
 import com.traveldna.backend.repository.TripDuplicationRepository;
 import com.traveldna.backend.model.DuplicateTripRequest;
+import com.traveldna.backend.model.TripRole;
+import com.traveldna.backend.model.TripScope;
 import java.time.DateTimeException;
 import java.time.LocalDate;
 import java.time.temporal.ChronoUnit;
@@ -44,7 +46,7 @@ public class TripService {
 
     @Transactional
     public TripResponse duplicate(UUID id, DuplicateTripRequest request) {
-        var source = access.require(id, true);
+        var source = access.requireOwnerForUpdate(id);
         LocalDate end;
         try {
             end = request.startDate().plusDays(ChronoUnit.DAYS.between(source.getStartDate(), source.getEndDate()));
@@ -60,7 +62,7 @@ public class TripService {
 
     @Transactional
     public TripResponse update(UUID id, CreateTripRequest request) {
-        var trip = access.require(id, true);
+        var trip = access.requireOwnerForUpdate(id);
         if ((!trip.getStartDate().equals(request.startDate()) || !trip.getEndDate().equals(request.endDate()))
                 && (activities.existsByTripIdAndDateBefore(id, request.startDate())
                     || activities.existsByTripIdAndDateAfter(id, request.endDate()))) {
@@ -71,21 +73,25 @@ public class TripService {
         return TripResponse.from(trip);
     }
 
-    public TripPage findAll(Pageable pageable) {
+    public TripPage findAll(Pageable pageable, TripScope scope) {
         if (pageable.getOffset() > Integer.MAX_VALUE) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Trip page offset is too large");
-        var page = repository.findByOwnerId(user.id(), PageRequest.of(
-                pageable.getPageNumber(), pageable.getPageSize(), Sort.by("startDate", "name", "id")));
-        return new TripPage(page.stream().map(TripResponse::from).toList(),
+        var page = scope == TripScope.SHARED
+                ? repository.findShared(user.id(), PageRequest.of(pageable.getPageNumber(), pageable.getPageSize()))
+                : repository.findByOwnerId(user.id(), PageRequest.of(
+                    pageable.getPageNumber(), pageable.getPageSize(), Sort.by("startDate", "name", "id")));
+        var role = scope == TripScope.SHARED ? TripRole.VIEWER : TripRole.OWNER;
+        return new TripPage(page.stream().map(trip -> TripResponse.from(trip, role)).toList(),
                 page.getNumber(), page.getSize(), page.hasNext(), page.getTotalElements(), page.getTotalPages());
     }
     @Transactional
     public void delete(UUID id) {
-        var trip = access.require(id, true);
+        var trip = access.requireOwnerForUpdate(id);
         activities.deleteAllForTrip(id);
         repository.delete(trip);
     }
 
     public Optional<TripResponse> findById(UUID id) {
-        return repository.findByIdAndOwnerId(id, user.id()).map(TripResponse::from);
+        return repository.findReadable(id, user.id()).map(trip -> TripResponse.from(trip,
+                user.id().equals(trip.getOwnerId()) ? TripRole.OWNER : TripRole.VIEWER));
     }
 }

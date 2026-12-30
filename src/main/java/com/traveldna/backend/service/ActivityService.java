@@ -63,7 +63,7 @@ public class ActivityService {
 
     @Transactional
     public void delete(UUID tripId, UUID activityId) {
-        access.require(tripId, true);
+        access.requireOwnerForUpdate(tripId);
         activities.delete(requireActivity(tripId, activityId));
     }
 
@@ -79,7 +79,7 @@ public class ActivityService {
     }
 
     public ActivityResponse findById(UUID tripId, UUID activityId) {
-        access.require(tripId, false);
+        access.requireReadable(tripId);
         return activities.findOneByIdAndTripId(activityId, tripId).map(ActivityResponse::from).orElseThrow(
                 () -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Activity not found"));
     }
@@ -128,7 +128,7 @@ public class ActivityService {
     }
 
     private void requireTripDay(UUID tripId, LocalDate date, boolean lockForWrite) {
-        var trip = access.require(tripId, lockForWrite);
+        var trip = lockForWrite ? access.requireOwnerForUpdate(tripId) : access.requireReadable(tripId);
         if (date.isBefore(trip.getStartDate()) || date.isAfter(trip.getEndDate())) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Activity date must be within the trip");
         }
