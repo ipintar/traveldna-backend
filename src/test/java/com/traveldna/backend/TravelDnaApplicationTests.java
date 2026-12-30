@@ -1138,6 +1138,126 @@ class TravelDnaApplicationTests {
         }
     }
 
+    @Test
+    void tripDuplicateCopiesAllFieldsBeyondPaginationAndRemapsTiedConnectionsIndependently() throws Exception {
+        var source = activityTrip();
+        var path = "/api/trips/" + source + "/activities";
+        var rich = withActivityLink(withLocation(withActivityDetails(
+                activityJson("2027-05-14", "Museum", "09:00", "Tickets and meeting point"), "90", "\"SIGHTSEEING\""),
+                locationJson()), "https://example.com/tickets");
+        assertThat(request("POST", path, rich).statusCode()).isEqualTo(201);
+        locatedActivity(path, "Hotel", "09:00", "2027-05-14");
+        var tied = jdbc.queryForList("select id from traveldna.activities where trip_id = ? order by id", UUID.class, source);
+        assertThat(request("PUT", path + "/" + tied.getFirst() + "/connection", connectionJson(tied.getLast(), "BUS")).statusCode()).isEqualTo(204);
+        jdbc.update("""
+                insert into traveldna.activities (id, trip_id, activity_date, name, start_time)
+                select gen_random_uuid(), ?, date '2027-05-16', 'Extra ' || n, time '14:00'
+                from generate_series(1, 31) n
+                """, source);
+        var created = request("POST", "/api/trips/" + source + "/duplicate", duplicateTripJson("  Another adventure  ", "2028-02-28"));
+        assertThat(created.statusCode()).isEqualTo(201);
+        assertThat(created.body()).contains("Another adventure", "2028-02-28", "2028-03-01");
+        var copyPath = URI.create(created.headers().firstValue("Location").orElseThrow()).getPath();
+        var copy = UUID.fromString(copyPath.substring("/api/trips/".length()));
+        assertThat(copy).isNotEqualTo(source);
+        assertThat(request("GET", copyPath, null).body()).isEqualTo(created.body());
+        var contentSql = """
+                select activity_date - cast(? as date) as relative_day, name, start_time, notes, duration_minutes,
+                       category, link, place_id, place_name, place_address, place_latitude, place_longitude
+                from traveldna.activities where trip_id = ? order by activity_date, start_time, id
+                """;
+        assertThat(jdbc.queryForList(contentSql, "2028-02-28", copy))
+                .isEqualTo(jdbc.queryForList(contentSql, "2027-05-14", source)).hasSize(33);
+        var sourceIds = jdbc.queryForList("select id from traveldna.activities where trip_id = ?", UUID.class, source);
+        var copyIds = jdbc.queryForList("select id from traveldna.activities where trip_id = ?", UUID.class, copy);
+        assertThat(copyIds).doesNotContainAnyElementsOf(sourceIds);
+        var copiedConnection = jdbc.queryForMap("""
+                select s.trip_id as source_trip, t.trip_id as target_trip, c.mode
+                from traveldna.activity_connections c join traveldna.activities s on s.id = c.source_id
+                join traveldna.activities t on t.id = c.target_id where s.trip_id = ?
+                """, copy);
+        assertThat(copiedConnection).containsEntry("source_trip", copy).containsEntry("target_trip", copy).containsEntry("mode", "BUS");
+        var map = request("GET", copyPath + "/activities/map?date=2028-02-28", null);
+        assertThat(map.body()).contains("BUS", "targetActivityId");
+        jdbc.update("update traveldna.activities set name = 'Changed copy' where id = ?", copyIds.getFirst());
+        assertThat(jdbc.queryForObject("select count(*) from traveldna.activities where trip_id = ? and name = 'Changed copy'", Integer.class, source)).isZero();
+        assertThat(request("DELETE", copyPath, null).statusCode()).isEqualTo(204);
+        assertThat(jdbc.queryForObject("select count(*) from traveldna.activities where trip_id = ?", Integer.class, source)).isEqualTo(33);
+        assertThat(jdbc.queryForObject("select count(*) from traveldna.activity_connections", Integer.class)).isEqualTo(1);
+    }
+
+    @Test
+    void tripDuplicateSupportsEmptySingleDayAndKeepsOwnershipOnServer() throws Exception {
+        var created = request("POST", "/api/trips", tripJson("Empty", "2027-01-01", "2027-01-01"));
+        var path = URI.create(created.headers().firstValue("Location").orElseThrow()).getPath();
+        var json = duplicateTripJson("Leap day", "2028-02-29");
+        json = json.substring(0, json.length() - 1) + ",\"ownerId\":\"" + TestAuthConfiguration.OTHER + "\"}";
+        var copy = request("POST", path + "/duplicate", json);
+        assertThat(copy.statusCode()).isEqualTo(201);
+        assertThat(copy.body()).contains("\"startDate\":\"2028-02-29\"", "\"endDate\":\"2028-02-29\"");
+        var copyPath = URI.create(copy.headers().firstValue("Location").orElseThrow()).getPath();
+        assertThat(requestAs(TestAuthConfiguration.token(TestAuthConfiguration.OTHER), "GET", copyPath, null).statusCode()).isEqualTo(404);
+        assertThat(jdbc.queryForObject("select count(*) from traveldna.trips where owner_id = ?", Integer.class, TestAuthConfiguration.USER)).isEqualTo(2);
+        assertThat(jdbc.queryForObject("select count(*) from traveldna.activities", Integer.class)).isZero();
+    }
+
+    @Test
+    void tripDuplicateRejectsInvalidDatesNamesAndForeignTripsWithoutWriting() throws Exception {
+        var source = activityTrip();
+        var path = "/api/trips/" + source + "/duplicate";
+        for (var body : new String[]{"{}", "null", duplicateTripJson(" ", "2028-01-01"),
+                duplicateTripJson("x".repeat(121), "2028-01-01"), duplicateTripJson("Copy", "not-a-date"),
+                duplicateTripJson("Copy", "0000-01-01"), duplicateTripJson("Copy", "9999-12-31")}) {
+            assertThat(request("POST", path, body).statusCode()).as(body).isEqualTo(400);
+        }
+        var body = duplicateTripJson("Copy", "2028-01-01");
+        assertThat(request("POST", "/api/trips/" + UUID.randomUUID() + "/duplicate", body).statusCode()).isEqualTo(404);
+        assertThat(requestAs(TestAuthConfiguration.token(TestAuthConfiguration.OTHER), "POST", path, body).statusCode()).isEqualTo(404);
+        assertThat(requestAs(null, "POST", path, body).statusCode()).isEqualTo(401);
+        assertThat(jdbc.queryForObject("select count(*) from traveldna.trips", Integer.class)).isEqualTo(1);
+    }
+
+    @Test
+    void tripDuplicateRollsBackTripAndBulkCopiedContentsTogether() throws Exception {
+        var source = activityTrip();
+        var path = "/api/trips/" + source + "/activities";
+        var first = locatedActivity(path, "Hotel", "08:00", "2027-05-14");
+        var second = locatedActivity(path, "Museum", "09:00", "2027-05-14");
+        request("PUT", path + "/" + first + "/connection", connectionJson(second, "CAR"));
+        new org.springframework.transaction.support.TransactionTemplate(transactionManager).executeWithoutResult(status -> {
+            tripService.duplicate(source, new com.traveldna.backend.model.DuplicateTripRequest("Rollback", java.time.LocalDate.of(2028, 1, 1)));
+            assertThat(jdbc.queryForObject("select count(*) from traveldna.activities", Integer.class)).isEqualTo(4);
+            assertThat(jdbc.queryForObject("select count(*) from traveldna.activity_connections", Integer.class)).isEqualTo(2);
+            status.setRollbackOnly();
+        });
+        assertThat(jdbc.queryForObject("select count(*) from traveldna.trips", Integer.class)).isEqualTo(1);
+        assertThat(jdbc.queryForObject("select count(*) from traveldna.activities", Integer.class)).isEqualTo(2);
+        assertThat(jdbc.queryForObject("select count(*) from traveldna.activity_connections", Integer.class)).isEqualTo(1);
+    }
+
+    @Test
+    void tripDuplicateWaitsForConcurrentChangesBeforeTakingItsSnapshot() throws Exception {
+        var source = activityTrip();
+        var activity = createActivity("/api/trips/" + source + "/activities");
+        var pending = new java.util.concurrent.atomic.AtomicReference<java.util.concurrent.Future<HttpResponse<String>>>();
+        try (var executor = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+            new org.springframework.transaction.support.TransactionTemplate(transactionManager).executeWithoutResult(status -> {
+                jdbc.queryForObject("select id from traveldna.trips where id = ? for update", UUID.class, source);
+                pending.set(executor.submit(() -> request("POST", "/api/trips/" + source + "/duplicate", duplicateTripJson("Snapshot", "2028-01-01"))));
+                awaitTripLockWait();
+                jdbc.update("update traveldna.activities set name = 'Latest saved plan' where id = ?", activity);
+            });
+            var result = pending.get().get(10, java.util.concurrent.TimeUnit.SECONDS);
+            assertThat(result.statusCode()).isEqualTo(201);
+            var copied = URI.create(result.headers().firstValue("Location").orElseThrow()).getPath();
+            assertThat(request("GET", copied + "/activities?date=2028-01-01", null).body()).contains("Latest saved plan");
+        }
+    }
+
+    private String duplicateTripJson(String name, String startDate) {
+        return "{\"name\":\"%s\",\"startDate\":\"%s\"}".formatted(name, startDate);
+    }
+
     private void awaitTripLockWait() {
         var deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
         while (System.nanoTime() < deadline) {

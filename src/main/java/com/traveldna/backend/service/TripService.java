@@ -7,6 +7,11 @@ import com.traveldna.backend.model.TripResponse;
 import com.traveldna.backend.model.CreateTripRequest;
 import com.traveldna.backend.model.TripPage;
 import com.traveldna.backend.security.CurrentUser;
+import com.traveldna.backend.repository.TripDuplicationRepository;
+import com.traveldna.backend.model.DuplicateTripRequest;
+import java.time.DateTimeException;
+import java.time.LocalDate;
+import java.time.temporal.ChronoUnit;
 
 import lombok.RequiredArgsConstructor;
 
@@ -29,11 +34,28 @@ public class TripService {
     private final ActivityRepository activities;
     private final TripAccess access;
     private final CurrentUser user;
+    private final TripDuplicationRepository duplication;
 
     @Transactional
     public TripResponse create(CreateTripRequest request) {
         var trip = repository.save(new Trip(user.id(), request.name(), request.startDate(), request.endDate()));
         return TripResponse.from(trip);
+    }
+
+    @Transactional
+    public TripResponse duplicate(UUID id, DuplicateTripRequest request) {
+        var source = access.require(id, true);
+        LocalDate end;
+        try {
+            end = request.startDate().plusDays(ChronoUnit.DAYS.between(source.getStartDate(), source.getEndDate()));
+            if (end.getYear() < 1 || end.getYear() > 9999) throw new DateTimeException("Unsupported end date");
+        } catch (DateTimeException | ArithmeticException invalid) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "The copied trip would end outside years 1 to 9999");
+        }
+        var copy = repository.saveAndFlush(new Trip(user.id(), request.name(), request.startDate(), end));
+        duplication.copyContents(source.getId(), copy.getId(),
+                Math.toIntExact(ChronoUnit.DAYS.between(source.getStartDate(), request.startDate())));
+        return TripResponse.from(copy);
     }
 
     @Transactional
