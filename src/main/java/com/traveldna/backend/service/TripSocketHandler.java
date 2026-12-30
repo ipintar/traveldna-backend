@@ -14,7 +14,6 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ExecutorService;
 import java.util.Map;
-import java.util.Set;
 import java.util.UUID;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.HttpStatus;
@@ -38,7 +37,6 @@ public class TripSocketHandler extends TextWebSocketHandler implements Handshake
     private final TripSharingRepository sharing;
     private final NotificationRepository notifications;
     private final Map<String, Connection> connections = new ConcurrentHashMap<>();
-    private final Set<UUID> dirty = ConcurrentHashMap.newKeySet();
     private final ExecutorService sends = Executors.newVirtualThreadPerTaskExecutor();
 
     private static final class Connection {
@@ -116,8 +114,7 @@ public class TripSocketHandler extends TextWebSocketHandler implements Handshake
 
     @TransactionalEventListener
     public void changed(TripChanged event) {
-        // No network I/O on the write transaction thread; bound the queue by active trip subscriptions.
-        if (connections.values().stream().anyMatch(c -> event.tripId().equals(c.trip))) dirty.add(event.tripId());
+        notifyTripSubscribers(event.tripId());
         // Access revocation/deletion is rare; invalidate open inboxes without exposing trip identifiers.
         if (event.accessChanged()) connections.values().stream().filter(c -> c.trip == null).forEach(c -> queueNotification(c, CHANGED));
     }
@@ -137,24 +134,20 @@ public class TripSocketHandler extends TextWebSocketHandler implements Handshake
         connections.values().stream().filter(c -> c.trip == null && c.user.equals(event.userId())).forEach(c -> queueNotification(c, CHANGED));
     }
 
-    @Scheduled(fixedDelay = 150)
-    public void flushChanges() {
-        for (var trip : Set.copyOf(dirty)) {
-            dirty.remove(trip);
-            var subscribers = connections.values().stream().filter(c -> trip.equals(c.trip)).toList();
-            if (subscribers.isEmpty()) continue;
-            try {
-                var users = subscribers.stream().map(c -> c.user).distinct().toList();
-                // One bounded permission query per changed trip, never one query per recipient.
-                var allowed = sharing.findAllowedSubscriberIds(trip, users);
-                for (var c : subscribers) {
-                    if (allowed.contains(c.user)) queueNotification(c, CHANGED);
-                    else closeConnection(c, CloseStatus.POLICY_VIOLATION);
-                }
-            } catch (Exception unavailable) {
-                // A failed permission check never broadcasts; reconnect performs a fresh authorized read.
-                subscribers.forEach(c -> closeConnection(c, CloseStatus.SERVER_ERROR));
+    private void notifyTripSubscribers(UUID trip) {
+        var subscribers = connections.values().stream().filter(c -> trip.equals(c.trip)).toList();
+        if (subscribers.isEmpty()) return;
+        try {
+            var users = subscribers.stream().map(c -> c.user).distinct().toList();
+            // One bounded permission query after commit; socket I/O stays on the send executor.
+            var allowed = sharing.findAllowedSubscriberIds(trip, users);
+            for (var c : subscribers) {
+                if (allowed.contains(c.user)) queueNotification(c, CHANGED);
+                else closeConnection(c, CloseStatus.POLICY_VIOLATION);
             }
+        } catch (Exception unavailable) {
+            // A failed permission check never broadcasts; reconnect performs a fresh authorized read.
+            subscribers.forEach(c -> closeConnection(c, CloseStatus.SERVER_ERROR));
         }
     }
 

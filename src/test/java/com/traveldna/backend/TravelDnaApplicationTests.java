@@ -1644,6 +1644,12 @@ class TravelDnaApplicationTests {
             assertThat(request("PUT", "/api/trips/" + trip, tripJson("", "2027-05-14", "2027-05-16")).statusCode()).isEqualTo(400);
             assertThat(socket.messages.poll(500, TimeUnit.MILLISECONDS)).isNull();
             assertThat(request("GET", "/api/trips/" + trip, null).body()).doesNotContain("Rollback");
+            new TransactionTemplate(transactionManager).executeWithoutResult(status -> {
+                tripService.update(trip, new CreateTripRequest("Committed", LocalDate.parse("2027-05-14"), LocalDate.parse("2027-05-16")));
+                assertThat(socket.messages).isEmpty();
+            });
+            socket.changed();
+            assertThat(request("GET", "/api/trips/" + trip, null).body()).contains("Committed");
         }
         request("PUT", "/api/trips/" + trip, tripJson("Changed offline", "2027-05-14", "2027-05-16"));
         try (var reconnected = openSocket(trip, TestAuthConfiguration.token(TestAuthConfiguration.USER))) { reconnected.changed(); }
