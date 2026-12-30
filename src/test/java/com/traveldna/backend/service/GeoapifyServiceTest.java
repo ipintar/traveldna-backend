@@ -3,16 +3,20 @@ package com.traveldna.backend.service;
 import com.sun.net.httpserver.HttpServer;
 import com.traveldna.backend.configuration.GeoapifyProperties;
 import jakarta.validation.Validation;
+import jakarta.validation.ValidatorFactory;
+import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.time.*;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.IntStream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.web.server.ResponseStatusException;
 import tools.jackson.databind.json.JsonMapper;
+
 import static org.assertj.core.api.Assertions.*;
 
 class GeoapifyServiceTest {
@@ -115,7 +119,7 @@ class GeoapifyServiceTest {
     void simultaneousSearchesShareOneRateLimit() {
         var limiter = new PlaceSearchLimiter(new GeoapifyProperties("test", URI.create("https://api.geoapify.com"),
                 Duration.ofSeconds(1), Duration.ofSeconds(2), 4, 2500), new MutableClock());
-        var admitted = java.util.stream.IntStream.range(0, 32).parallel().filter(i -> limiter.acquire()).count();
+        var admitted = IntStream.range(0, 32).parallel().filter(i -> limiter.acquire()).count();
         assertThat(admitted).isEqualTo(1);
     }
 
@@ -129,7 +133,7 @@ class GeoapifyServiceTest {
     private static final class Fixture implements AutoCloseable {
         final HttpServer server;
         final GeoapifyService service;
-        final jakarta.validation.ValidatorFactory factory = Validation.buildDefaultValidatorFactory();
+        final ValidatorFactory factory = Validation.buildDefaultValidatorFactory();
         final AtomicInteger calls = new AtomicInteger();
         final Duration timeout;
         volatile String query;
@@ -147,7 +151,7 @@ class GeoapifyServiceTest {
                     var data = body.getBytes(StandardCharsets.UTF_8);
                     exchange.sendResponseHeaders(status, data.length);
                     exchange.getResponseBody().write(data);
-                } catch (java.io.IOException ignored) { /* A timed-out client may close the test connection. */ }
+                } catch (IOException ignored) { /* A timed-out client may close the test connection. */ }
             });
             server.start();
             service = new GeoapifyService(settings("test-key"), JsonMapper.builder().build(), factory.getValidator());

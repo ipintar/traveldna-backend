@@ -5,10 +5,13 @@ import com.traveldna.backend.model.ActivityConnectionRequest;
 import com.traveldna.backend.model.ActivityPredecessor;
 import com.traveldna.backend.model.CreateActivityRequest;
 import com.traveldna.backend.model.TransportMode;
+import com.traveldna.backend.model.TripChanged;
+import org.springframework.context.ApplicationEventPublisher;
 import com.traveldna.backend.repository.ActivityConnectionRepository;
 import com.traveldna.backend.repository.ActivityRepository;
 import com.traveldna.backend.repository.TripRepository;
 import java.util.UUID;
+import java.util.Locale;
 import java.time.LocalDate;
 import java.time.LocalTime;
 import lombok.RequiredArgsConstructor;
@@ -21,9 +24,11 @@ import org.springframework.web.server.ResponseStatusException;
 @RequiredArgsConstructor
 @Service
 public class ActivityConnectionService {
+    private final ApplicationEventPublisher events;
     private final TripAccess access;
     private final ActivityRepository activities;
     private final ActivityConnectionRepository connections;
+    private final NotificationService notifications;
 
     @Transactional
     public void update(UUID tripId, UUID sourceId, ActivityConnectionRequest request) {
@@ -38,7 +43,12 @@ public class ActivityConnectionService {
         if (following.isEmpty() || !following.getFirst().equals(request.targetActivityId())) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "Refresh the map and choose the next located activity in this day");
         }
-        setChoice(sourceId, request.targetActivityId(), request.mode());
+        var choice = setChoice(sourceId, request.targetActivityId(), request.mode());
+        if (choice.changed()) notifications.record(tripId, sourceId, source.getDate(), "Travel updated",
+                choice.before() == request.mode()
+                    ? "Travel after “" + source.getName() + "” now connects to the next activity by " + modeLabel(request.mode()) + "."
+                    : "Travel after “" + source.getName() + "”: " + modeLabel(choice.before()) + " → " + modeLabel(request.mode()) + ".");
+        events.publishEvent(new TripChanged(tripId));
     }
 
     public ActivityPredecessor findPrevious(UUID tripId, LocalDate date, LocalTime time, UUID excludeId) {
@@ -62,13 +72,20 @@ public class ActivityConnectionService {
         }
     }
 
-    public void applyIncoming(UUID targetId, CreateActivityRequest request) {
+    public boolean applyIncoming(UUID targetId, CreateActivityRequest request) {
         var incoming = request.incomingConnection();
-        if (incoming != null) setChoice(incoming.sourceActivityId(), targetId, incoming.mode());
+        return incoming != null && setChoice(incoming.sourceActivityId(), targetId, incoming.mode()).changed();
     }
 
-    private void setChoice(UUID sourceId, UUID targetId, TransportMode mode) {
+    private record ChoiceChange(boolean changed, TransportMode before) {}
+
+    private String modeLabel(TransportMode mode) { return mode == null ? "not set" : mode.name().toLowerCase(Locale.ROOT).replace('_', ' '); }
+
+    private ChoiceChange setChoice(UUID sourceId, UUID targetId, TransportMode mode) {
         var existing = connections.findById(sourceId);
+        var before = existing.map(ActivityConnection::getMode).orElse(null);
+        if (mode == null && existing.isEmpty() || existing.isPresent() && mode == before && targetId.equals(existing.get().getTargetId()))
+            return new ChoiceChange(false, before);
         if (mode == null) {
             existing.ifPresent(connections::delete);
         } else if (existing.isPresent()) {
@@ -76,5 +93,6 @@ public class ActivityConnectionService {
         } else {
             connections.save(new ActivityConnection(sourceId, targetId, mode));
         }
+        return new ChoiceChange(true, before);
     }
 }

@@ -7,6 +7,8 @@ import com.traveldna.backend.model.TripRole;
 import com.traveldna.backend.model.TripGroupPage;
 import com.traveldna.backend.model.TripMemberResponse;
 import com.traveldna.backend.model.MemberNameRequest;
+import com.traveldna.backend.model.TripChanged;
+import org.springframework.context.ApplicationEventPublisher;
 import com.traveldna.backend.entity.Trip;
 import org.springframework.data.domain.Pageable;
 import com.traveldna.backend.repository.TripRepository;
@@ -31,6 +33,7 @@ import org.springframework.web.server.ResponseStatusException;
 @RequiredArgsConstructor
 @Transactional
 public class TripSharingService {
+    private final ApplicationEventPublisher events;
     private static final SecureRandom RANDOM = new SecureRandom();
     private final TripAccess access;
     private final TripRepository trips;
@@ -60,6 +63,7 @@ public class TripSharingService {
             if (!invitation.expiresAt().isAfter(Instant.now())) throw unavailable();
             sharing.accept(trip.getId(), current, request.displayName() == null
                     ? "Traveler " + current.toString().substring(0, 8) : request.displayName());
+            events.publishEvent(new TripChanged(trip.getId()));
         }
         return TripResponse.from(trip, TripRole.VIEWER);
     }
@@ -80,16 +84,19 @@ public class TripSharingService {
         var trip = access.requireOwnerForUpdate(id);
         if (memberId.equals(trip.getOwnerId())) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "The owner cannot be removed");
         sharing.removeMember(id, memberId, true);
+        events.publishEvent(new TripChanged(id, true));
     }
 
     public void leave(UUID id) {
         requireViewerForUpdate(id);
         sharing.removeMember(id, user.id(), false);
+        events.publishEvent(new TripChanged(id, true));
     }
 
     public void rename(UUID id, MemberNameRequest request) {
         requireViewerForUpdate(id);
         sharing.rename(id, user.id(), request.displayName());
+        events.publishEvent(new TripChanged(id));
     }
 
     private Trip requireViewerForUpdate(UUID id) {
@@ -103,6 +110,7 @@ public class TripSharingService {
     public void stopSharing(UUID id) {
         access.requireOwnerForUpdate(id);
         sharing.stopSharing(id);
+        events.publishEvent(new TripChanged(id, true));
     }
 
     private ResponseStatusException unavailable() {

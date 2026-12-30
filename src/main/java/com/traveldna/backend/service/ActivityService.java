@@ -10,6 +10,8 @@ import com.traveldna.backend.model.ActivityOverlapRequest;
 import com.traveldna.backend.model.ActivityOverlaps;
 import com.traveldna.backend.model.ActivityPredecessor;
 import com.traveldna.backend.model.ActivityPredecessorRequest;
+import com.traveldna.backend.model.TripChanged;
+import org.springframework.context.ApplicationEventPublisher;
 
 import lombok.RequiredArgsConstructor;
 
@@ -30,9 +32,11 @@ import org.springframework.web.server.ResponseStatusException;
 @Service
 @Transactional(readOnly = true)
 public class ActivityService {
+    private final ApplicationEventPublisher events;
     private final TripAccess access;
     private final ActivityRepository activities;
     private final ActivityConnectionService connections;
+    private final NotificationService notifications;
 
     @Transactional
     public ActivityResponse create(UUID tripId, CreateActivityRequest request) {
@@ -46,6 +50,9 @@ public class ActivityService {
             activities.flush();
             connections.applyIncoming(activity.getId(), request);
         }
+        notifications.record(tripId, activity.getId(), activity.getDate(), "Activity added",
+                "“" + activity.getName() + "” added for " + activity.getDate() + " at " + activity.getStartTime() + ".");
+        events.publishEvent(new TripChanged(tripId));
         return ActivityResponse.from(activity);
     }
 
@@ -53,18 +60,25 @@ public class ActivityService {
     public ActivityResponse update(UUID tripId, UUID activityId, CreateActivityRequest request) {
         requireTripDay(tripId, request.date(), true);
         var activity = requireActivity(tripId, activityId);
+        var before = ActivityResponse.from(activity);
         connections.validateIncoming(tripId, activityId, request);
         activity.update(request.date(), request.name(), LocalTime.parse(request.startTime()), request.notes(),
                 request.durationMinutes(), request.category(), request.link());
         applyLocation(activity, request);
-        connections.applyIncoming(activityId, request);
+        var travelChanged = connections.applyIncoming(activityId, request);
+        notifications.activityUpdated(tripId, before, ActivityResponse.from(activity), travelChanged);
+        events.publishEvent(new TripChanged(tripId));
         return ActivityResponse.from(activity);
     }
 
     @Transactional
     public void delete(UUID tripId, UUID activityId) {
         access.requireOwnerForUpdate(tripId);
-        activities.delete(requireActivity(tripId, activityId));
+        var activity = requireActivity(tripId, activityId);
+        notifications.record(tripId, null, activity.getDate(), "Activity deleted",
+                "“" + activity.getName() + "” removed from " + activity.getDate() + " at " + activity.getStartTime() + ".");
+        activities.delete(activity);
+        events.publishEvent(new TripChanged(tripId));
     }
 
     private void applyLocation(TripActivity activity, CreateActivityRequest request) {

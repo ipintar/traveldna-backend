@@ -11,6 +11,8 @@ import com.traveldna.backend.repository.TripDuplicationRepository;
 import com.traveldna.backend.model.DuplicateTripRequest;
 import com.traveldna.backend.model.TripRole;
 import com.traveldna.backend.model.TripScope;
+import com.traveldna.backend.model.TripChanged;
+import org.springframework.context.ApplicationEventPublisher;
 import java.time.DateTimeException;
 import java.time.LocalDate;
 import java.time.temporal.ChronoUnit;
@@ -32,11 +34,13 @@ import org.springframework.web.server.ResponseStatusException;
 @Service
 @Transactional(readOnly = true)
 public class TripService {
+    private final ApplicationEventPublisher events;
     private final TripRepository repository;
     private final ActivityRepository activities;
     private final TripAccess access;
     private final CurrentUser user;
     private final TripDuplicationRepository duplication;
+    private final NotificationService notifications;
 
     @Transactional
     public TripResponse create(CreateTripRequest request) {
@@ -69,7 +73,10 @@ public class TripService {
             throw new ResponseStatusException(HttpStatus.CONFLICT,
                     "Existing activities fall outside these dates. Move or delete them before shortening the trip.");
         }
+        var before = TripResponse.from(trip);
         trip.update(request.name(), request.startDate(), request.endDate());
+        notifications.tripUpdated(id, before, TripResponse.from(trip));
+        events.publishEvent(new TripChanged(id));
         return TripResponse.from(trip);
     }
 
@@ -88,6 +95,7 @@ public class TripService {
         var trip = access.requireOwnerForUpdate(id);
         activities.deleteAllForTrip(id);
         repository.delete(trip);
+        events.publishEvent(new TripChanged(id, true));
     }
 
     public Optional<TripResponse> findById(UUID id) {

@@ -1,12 +1,15 @@
 package com.traveldna.backend.repository;
 
-import java.time.Instant;
-import java.time.OffsetDateTime;
-import java.util.Optional;
-import java.util.UUID;
-import java.util.List;
 import com.traveldna.backend.model.TripMemberResponse;
 import com.traveldna.backend.model.TripRole;
+import java.time.Instant;
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
+import java.util.Collection;
+import java.util.List;
+import java.util.Optional;
+import java.util.Set;
+import java.util.UUID;
 import lombok.RequiredArgsConstructor;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Repository;
@@ -31,7 +34,7 @@ public class TripSharingRepository {
                 on conflict (trip_id) do update set token_hash = excluded.token_hash,
                     expires_at = excluded.expires_at
                 """).param("id", tripId).param("hash", hash)
-                .param("expiry", OffsetDateTime.ofInstant(expiresAt, java.time.ZoneOffset.UTC)).update();
+                .param("expiry", OffsetDateTime.ofInstant(expiresAt, ZoneOffset.UTC)).update();
         jdbc.sql("delete from traveldna.trip_member_blocks where trip_id = :id").param("id", tripId).update();
     }
 
@@ -48,6 +51,14 @@ public class TripSharingRepository {
     public boolean isBlocked(UUID tripId, UUID userId) {
         return jdbc.sql("select exists(select 1 from traveldna.trip_member_blocks where trip_id = :trip and user_id = :user)")
                 .param("trip", tripId).param("user", userId).query(Boolean.class).single();
+    }
+
+    public Set<UUID> findAllowedSubscriberIds(UUID tripId, Collection<UUID> userIds) {
+        if (userIds.isEmpty()) return Set.of();
+        return Set.copyOf(jdbc.sql("""
+                select owner_id from traveldna.trips where id = :trip and owner_id in (:users)
+                union select user_id from traveldna.trip_members where trip_id = :trip and user_id in (:users)
+                """).param("trip", tripId).param("users", userIds).query(UUID.class).list());
     }
 
     public List<TripMemberResponse> members(UUID tripId, UUID currentUser, int limit, long offset) {

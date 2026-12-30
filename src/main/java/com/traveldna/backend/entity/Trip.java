@@ -1,14 +1,14 @@
 package com.traveldna.backend.entity;
 
-import java.time.LocalDate;
-import java.util.UUID;
-
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.GeneratedValue;
 import jakarta.persistence.GenerationType;
 import jakarta.persistence.Id;
 import jakarta.persistence.Table;
+import java.time.LocalDate;
+import java.util.Objects;
+import java.util.UUID;
 import lombok.AccessLevel;
 import lombok.Getter;
 import lombok.NoArgsConstructor;
@@ -35,7 +35,7 @@ public class Trip {
     private LocalDate endDate;
 
     public Trip(UUID ownerId, String name, LocalDate startDate, LocalDate endDate) {
-        this.ownerId = java.util.Objects.requireNonNull(ownerId);
+        this.ownerId = Objects.requireNonNull(ownerId);
         this.name = name;
         this.startDate = startDate;
         this.endDate = endDate;
