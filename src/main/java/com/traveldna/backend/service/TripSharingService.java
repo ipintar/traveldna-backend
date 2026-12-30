@@ -4,6 +4,11 @@ import com.traveldna.backend.model.JoinTripRequest;
 import com.traveldna.backend.model.TripInvitationResponse;
 import com.traveldna.backend.model.TripResponse;
 import com.traveldna.backend.model.TripRole;
+import com.traveldna.backend.model.TripGroupPage;
+import com.traveldna.backend.model.TripMemberResponse;
+import com.traveldna.backend.model.MemberNameRequest;
+import com.traveldna.backend.entity.Trip;
+import org.springframework.data.domain.Pageable;
 import com.traveldna.backend.repository.TripRepository;
 import com.traveldna.backend.repository.TripSharingRepository;
 import com.traveldna.backend.security.CurrentUser;
@@ -50,10 +55,49 @@ public class TripSharingService {
         var invitation = sharing.findInvitation(hash).orElseThrow(this::unavailable);
         var current = user.id();
         if (current.equals(trip.getOwnerId())) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "You already own this trip");
-        if (invitation.acceptedBy() != null && !invitation.acceptedBy().equals(current)) throw unavailable();
-        if (invitation.acceptedBy() == null && !invitation.expiresAt().isAfter(Instant.now())) throw unavailable();
-        sharing.accept(trip.getId(), current);
+        if (sharing.isBlocked(trip.getId(), current)) throw unavailable();
+        if (!sharing.isMember(trip.getId(), current)) {
+            if (!invitation.expiresAt().isAfter(Instant.now())) throw unavailable();
+            sharing.accept(trip.getId(), current, request.displayName() == null
+                    ? "Traveler " + current.toString().substring(0, 8) : request.displayName());
+        }
         return TripResponse.from(trip, TripRole.VIEWER);
+    }
+
+    @Transactional(readOnly = true)
+    public TripGroupPage group(UUID id, Pageable page) {
+        var trip = access.requireReadable(id);
+        if (page.getOffset() > Integer.MAX_VALUE) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Page offset is too large");
+        var count = sharing.memberCount(id);
+        var members = sharing.members(id, user.id(), page.getPageSize(), page.getOffset());
+        var owner = new TripMemberResponse(trip.getOwnerId(), "Trip owner", TripRole.OWNER, user.id().equals(trip.getOwnerId()));
+        var self = owner.currentUser() ? owner : sharing.member(id, user.id()).orElseThrow(this::unavailable);
+        return new TripGroupPage(owner, self, members, page.getPageNumber(), page.getPageSize(),
+                page.getOffset() + members.size() < count, count, (int) Math.ceilDiv(count, page.getPageSize()));
+    }
+
+    public void removeMember(UUID id, UUID memberId) {
+        var trip = access.requireOwnerForUpdate(id);
+        if (memberId.equals(trip.getOwnerId())) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "The owner cannot be removed");
+        sharing.removeMember(id, memberId, true);
+    }
+
+    public void leave(UUID id) {
+        requireViewerForUpdate(id);
+        sharing.removeMember(id, user.id(), false);
+    }
+
+    public void rename(UUID id, MemberNameRequest request) {
+        requireViewerForUpdate(id);
+        sharing.rename(id, user.id(), request.displayName());
+    }
+
+    private Trip requireViewerForUpdate(UUID id) {
+        access.requireReadable(id);
+        var trip = trips.findForUpdate(id).orElseThrow(this::unavailable);
+        if (user.id().equals(trip.getOwnerId())) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "The owner manages the trip");
+        if (!sharing.isMember(id, user.id())) throw unavailable();
+        return trip;
     }
 
     public void stopSharing(UUID id) {

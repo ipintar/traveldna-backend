@@ -1303,7 +1303,7 @@ class TravelDnaApplicationTests {
     }
 
     @Test
-    void sharingAcceptanceIsSingleUseAndIdempotentForItsRecipientUnderConcurrency() throws Exception {
+    void sharingGroupCodeAcceptsMultipleRecipientsAndIsIdempotentUnderConcurrency() throws Exception {
         var trip = activityTrip();
         var code = sharingCode(trip);
         var viewer = TestAuthConfiguration.token(TestAuthConfiguration.OTHER);
@@ -1313,12 +1313,12 @@ class TravelDnaApplicationTests {
             var two = executor.submit(() -> requestAs(third, "POST", "/api/trip-invitations/accept", joinJson(code)));
             var a = one.get(10, java.util.concurrent.TimeUnit.SECONDS);
             var b = two.get(10, java.util.concurrent.TimeUnit.SECONDS);
-            assertThat(java.util.List.of(a.statusCode(), b.statusCode())).containsExactlyInAnyOrder(200, 404);
+            assertThat(java.util.List.of(a.statusCode(), b.statusCode())).containsOnly(200);
             var winner = a.statusCode() == 200 ? viewer : third;
             jdbc.update("update traveldna.trip_invitations set expires_at = now() - interval '1 minute'");
             assertThat(requestAs(winner, "POST", "/api/trip-invitations/accept", joinJson(code)).statusCode()).isEqualTo(200);
         }
-        assertThat(jdbc.queryForObject("select count(*) from traveldna.trip_members", Integer.class)).isEqualTo(1);
+        assertThat(jdbc.queryForObject("select count(*) from traveldna.trip_members", Integer.class)).isEqualTo(2);
     }
 
     @Test
@@ -1399,6 +1399,103 @@ class TravelDnaApplicationTests {
         request("DELETE", "/api/trips/" + trip, null);
         assertThat(jdbc.queryForObject("select count(*) from traveldna.trip_members", Integer.class)).isZero();
         assertThat(jdbc.queryForObject("select count(*) from traveldna.trip_invitations", Integer.class)).isZero();
+    }
+
+    @Test
+    void groupRosterIsPaginatedVisibleOnlyToGroupAndUsesPublicNames() throws Exception {
+        var trip = activityTrip();
+        var path = "/api/trips/" + trip;
+        var code = sharingCode(trip);
+        var viewer = TestAuthConfiguration.token(TestAuthConfiguration.OTHER);
+        var third = TestAuthConfiguration.token(UUID.fromString("33333333-3333-4333-8333-333333333333"));
+        assertThat(requestAs(viewer, "POST", "/api/trip-invitations/accept", groupJoinJson(code, "  Ana  ")).statusCode()).isEqualTo(200);
+        assertThat(requestAs(third, "POST", "/api/trip-invitations/accept", groupJoinJson(code, "Marko")).statusCode()).isEqualTo(200);
+        var group = request("GET", path + "/group?size=1", null);
+        assertThat(group.statusCode()).isEqualTo(200);
+        assertThat(group.body()).contains("Trip owner", "\"role\":\"OWNER\"", "Ana", "\"totalElements\":2", "\"hasNext\":true").doesNotContain("email");
+        assertThat(request("GET", path + "/group?size=1&page=1", null).body()).contains("Marko", "\"hasNext\":false");
+        assertThat(requestAs(viewer, "GET", path + "/group", null).body()).contains("\"displayName\":\"Ana\",\"role\":\"VIEWER\",\"currentUser\":true");
+        var offPageSelf = tools.jackson.databind.json.JsonMapper.builder().build().readTree(
+                requestAs(viewer, "GET", path + "/group?size=1&page=1", null).body());
+        assertThat(offPageSelf.get("self").get("displayName").asString()).isEqualTo("Ana");
+        assertThat(offPageSelf.get("self").get("currentUser").asBoolean()).isTrue();
+        assertThat(offPageSelf.get("items").get(0).get("displayName").asString()).isEqualTo("Marko");
+        var stranger = TestAuthConfiguration.token(UUID.fromString("44444444-4444-4444-8444-444444444444"));
+        assertThat(requestAs(stranger, "GET", path + "/group", null).statusCode()).isEqualTo(404);
+        assertThat(request("GET", path + "/group?page=2147483647&size=100", null).statusCode()).isEqualTo(400);
+    }
+
+    @Test
+    void groupRemovalBlocksCurrentCodeForThatMemberButNewCodeAllowsReinvitation() throws Exception {
+        var trip = activityTrip();
+        var path = "/api/trips/" + trip;
+        var code = sharingCode(trip);
+        var viewer = TestAuthConfiguration.token(TestAuthConfiguration.OTHER);
+        var third = TestAuthConfiguration.token(UUID.fromString("33333333-3333-4333-8333-333333333333"));
+        requestAs(viewer, "POST", "/api/trip-invitations/accept", groupJoinJson(code, "Ana"));
+        assertThat(request("DELETE", path + "/members/" + TestAuthConfiguration.OTHER, null).statusCode()).isEqualTo(204);
+        assertThat(request("DELETE", path + "/members/" + TestAuthConfiguration.OTHER, null).statusCode()).isEqualTo(204);
+        assertThat(requestAs(viewer, "GET", path, null).statusCode()).isEqualTo(404);
+        assertThat(requestAs(viewer, "POST", "/api/trip-invitations/accept", groupJoinJson(code, "Ana")).statusCode()).isEqualTo(404);
+        assertThat(requestAs(third, "POST", "/api/trip-invitations/accept", groupJoinJson(code, "Marko")).statusCode()).isEqualTo(200);
+        assertThat(requestAs(third, "DELETE", path + "/members/" + TestAuthConfiguration.OTHER, null).statusCode()).isEqualTo(404);
+        assertThat(request("DELETE", path + "/members/" + TestAuthConfiguration.USER, null).statusCode()).isEqualTo(400);
+        var next = sharingCode(trip);
+        assertThat(requestAs(viewer, "POST", "/api/trip-invitations/accept", groupJoinJson(next, "Ana again")).statusCode()).isEqualTo(200);
+        assertThat(requestAs(third, "GET", path, null).statusCode()).isEqualTo(200);
+        assertThat(jdbc.queryForObject("select count(*) from traveldna.trip_member_blocks", Integer.class)).isZero();
+        assertThat(jdbc.queryForObject("select count(*) from traveldna.trip_members", Integer.class)).isEqualTo(2);
+    }
+
+    @Test
+    void groupMemberCanRenameSelfAndLeaveWhileOwnerCannotLeave() throws Exception {
+        var trip = activityTrip();
+        var path = "/api/trips/" + trip;
+        var code = sharingCode(trip);
+        var viewer = TestAuthConfiguration.token(TestAuthConfiguration.OTHER);
+        requestAs(viewer, "POST", "/api/trip-invitations/accept", groupJoinJson(code, "Ana"));
+        assertThat(requestAs(viewer, "PUT", path + "/members/me", "{\"displayName\":\"  New name  \"}").statusCode()).isEqualTo(204);
+        assertThat(request("GET", path + "/group", null).body()).contains("New name").doesNotContain("\"displayName\":\"Ana\"");
+        for (var body : new String[]{"{}", "{\"displayName\":\" \"}", "{\"displayName\":\"" + "x".repeat(81) + "\"}"})
+            assertThat(requestAs(viewer, "PUT", path + "/members/me", body).statusCode()).isEqualTo(400);
+        assertThat(request("DELETE", path + "/members/me", null).statusCode()).isEqualTo(400);
+        assertThat(request("PUT", path + "/members/me", "{\"displayName\":\"Owner\"}").statusCode()).isEqualTo(400);
+        assertThat(requestAs(viewer, "DELETE", path + "/members/me", null).statusCode()).isEqualTo(204);
+        assertThat(requestAs(viewer, "GET", path + "/group", null).statusCode()).isEqualTo(404);
+        assertThat(jdbc.queryForObject("select count(*) from traveldna.trip_member_blocks", Integer.class)).isZero();
+        assertThat(requestAs(viewer, "POST", "/api/trip-invitations/accept", groupJoinJson(code, "Back again")).statusCode()).isEqualTo(200);
+        request("DELETE", path + "/members/" + TestAuthConfiguration.OTHER, null);
+        request("DELETE", path + "/sharing", null);
+        assertThat(jdbc.queryForObject("select count(*) from traveldna.trip_member_blocks", Integer.class)).isZero();
+    }
+
+    @Test
+    void groupRemovalCannotBeUndoneByAConcurrentJoinAndBlocksCascadeOnDelete() throws Exception {
+        var trip = activityTrip();
+        var path = "/api/trips/" + trip;
+        var viewer = TestAuthConfiguration.token(TestAuthConfiguration.OTHER);
+        var code = sharingCode(trip);
+        requestAs(viewer, "POST", "/api/trip-invitations/accept", groupJoinJson(code, "Ana"));
+        var pending = new java.util.concurrent.atomic.AtomicReference<java.util.concurrent.Future<HttpResponse<String>>>();
+        try (var executor = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+            new org.springframework.transaction.support.TransactionTemplate(transactionManager).executeWithoutResult(status -> {
+                jdbc.queryForObject("select id from traveldna.trips where id = ? for update", UUID.class, trip);
+                pending.set(executor.submit(() -> requestAs(viewer, "POST", "/api/trip-invitations/accept", groupJoinJson(code, "Ana"))));
+                awaitTripLockWait();
+                jdbc.update("delete from traveldna.trip_members where trip_id = ? and user_id = ?", trip, TestAuthConfiguration.OTHER);
+                jdbc.update("insert into traveldna.trip_member_blocks(trip_id,user_id) values (?,?)", trip, TestAuthConfiguration.OTHER);
+            });
+            assertThat(pending.get().get(10, java.util.concurrent.TimeUnit.SECONDS).statusCode()).isEqualTo(404);
+        }
+        var copy = request("POST", path + "/duplicate", duplicateTripJson("Private copy", "2028-01-01"));
+        assertThat(copy.statusCode()).isEqualTo(201);
+        assertThat(jdbc.queryForObject("select count(*) from traveldna.trip_member_blocks", Integer.class)).isEqualTo(1);
+        request("DELETE", path, null);
+        assertThat(jdbc.queryForObject("select count(*) from traveldna.trip_member_blocks", Integer.class)).isZero();
+    }
+
+    private String groupJoinJson(String code, String name) {
+        return "{\"code\":\"%s\",\"displayName\":\"%s\"}".formatted(code, name);
     }
 
     private String sharingCode(UUID trip) throws Exception {
