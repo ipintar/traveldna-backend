@@ -61,7 +61,9 @@ public class TripService {
         } catch (DateTimeException | ArithmeticException invalid) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "The copied trip would end outside years 1 to 9999");
         }
-        var copy = repository.saveAndFlush(new Trip(user.id(), request.name(), request.startDate(), end));
+        var copy = new Trip(user.id(), request.name(), request.startDate(), end);
+        copy.changeExpenseCurrency(source.getExpenseCurrency());
+        repository.saveAndFlush(copy);
         duplication.copyContents(source.getId(), copy.getId(),
                 Math.toIntExact(ChronoUnit.DAYS.between(source.getStartDate(), request.startDate())));
         return TripResponse.from(copy);

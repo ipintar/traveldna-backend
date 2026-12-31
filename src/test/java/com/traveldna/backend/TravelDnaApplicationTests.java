@@ -33,6 +33,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.List;
+import java.util.Map;
 import java.util.regex.Pattern;
 import java.util.UUID;
 import org.awaitility.Awaitility;
@@ -262,7 +263,7 @@ class TravelDnaApplicationTests {
         assertThat(jdbc.queryForObject(
                 "select count(*) from information_schema.schemata where schema_name = 'traveldna'",
                 Integer.class)).isEqualTo(1);
-        assertThat(flyway.info().current().getVersion().getVersion()).isEqualTo("13");
+        assertThat(flyway.info().current().getVersion().getVersion()).isEqualTo("14");
         assertThat(flyway.info().pending()).isEmpty();
         assertThat(flyway.migrate().migrationsExecuted).isZero();
     }
@@ -1710,6 +1711,57 @@ class TravelDnaApplicationTests {
             var result = request("GET", path, null);
             assertThat(result.body()).contains("Documents", "\"completed\":true").doesNotContain("Rollback");
         }
+    }
+
+    private String expenseJson(String amount, String currency) throws Exception {
+        return JsonMapper.builder().build().writeValueAsString(Map.of("name","Tickets","amount",amount,"category","ACTIVITIES","currency",currency));
+    }
+
+    @Test
+    void expensesUseExactAmountsAndFullTripTotalsIndependentOfPagination() throws Exception {
+        var trip = activityTrip(); var path = "/api/trips/"+trip+"/expenses";
+        assertThat(request("POST",path,expenseJson("0.10","EUR")).statusCode()).isEqualTo(201);
+        assertThat(request("POST",path,expenseJson("0.20","EUR")).statusCode()).isEqualTo(201);
+        var page=JsonMapper.builder().build().readTree(request("GET",path+"?size=1",null).body());
+        assertThat(page.get("items").size()).isEqualTo(1);
+        assertThat(page.get("total").asString()).isEqualTo("0.30");
+        assertThat(page.get("categories").get(0).get("amount").asString()).isEqualTo("0.30");
+        assertThat(page.get("totalElements").asLong()).isEqualTo(2);
+        assertThat(request("POST",path,expenseJson("0.001","EUR")).statusCode()).isEqualTo(400);
+        assertThat(request("POST",path,expenseJson("0","EUR")).statusCode()).isEqualTo(400);
+        assertThat(request("POST",path,expenseJson("-1","EUR")).statusCode()).isEqualTo(400);
+        assertThat(request("POST",path,expenseJson("1000000000000","EUR")).statusCode()).isEqualTo(400);
+        assertThat(request("POST",path,expenseJson("1","USD")).statusCode()).isEqualTo(409);
+        assertThat(request("PUT",path+"/currency", "{\"currency\":\"USD\"}").statusCode()).isEqualTo(409);
+        assertThat(request("GET",path+"?page=2147483647&size=100",null).statusCode()).isEqualTo(400);
+        var empty=activityTrip(); var other="/api/trips/"+empty+"/expenses";
+        assertThat(request("PUT",other+"/currency", "{\"currency\":\"JPY\"}").statusCode()).isEqualTo(204);
+        assertThat(request("POST",other,expenseJson("1.10","JPY")).statusCode()).isEqualTo(400);
+        assertThat(request("POST",other,expenseJson("100","JPY")).statusCode()).isEqualTo(201);
+        assertThat(request("GET",other,null).body()).contains("\"total\":\"100\"");
+    }
+
+    @Test
+    void expensesEnforceMembershipAndEditorWritesAndCascadeWithFreshCopy() throws Exception {
+        var trip=activityTrip(); var path="/api/trips/"+trip; var viewer=TestAuthConfiguration.token(TestAuthConfiguration.OTHER);
+        assertThat(requestAs(viewer,"GET",path+"/expenses",null).statusCode()).isEqualTo(404);
+        requestAs(viewer,"POST","/api/trip-invitations/accept",groupJoinJson(sharingCode(trip),"Ana"));
+        assertThat(requestAs(viewer,"GET",path+"/expenses",null).statusCode()).isEqualTo(200);
+        assertThat(requestAs(viewer,"POST",path+"/expenses",expenseJson("1","EUR")).statusCode()).isEqualTo(404);
+        request("PUT",path+"/members/"+TestAuthConfiguration.OTHER+"/role","{\"role\":\"EDITOR\"}");
+        requestAs(viewer,"PUT",path+"/expenses/currency","{\"currency\":\"USD\"}");
+        var created=requestAs(viewer,"POST",path+"/expenses",expenseJson("12.50","USD"));
+        assertThat(created.statusCode()).isEqualTo(201);
+        var id=JsonMapper.builder().build().readTree(created.body()).get("id").asString();
+        assertThat(requestAs(viewer,"PUT",path+"/expenses/"+id,expenseJson("20","USD")).statusCode()).isEqualTo(200);
+        var foreign=activityTrip();
+        assertThat(request("DELETE","/api/trips/"+foreign+"/expenses/"+id,null).statusCode()).isEqualTo(404);
+        var copy=tripService.duplicate(trip,new DuplicateTripRequest("Copy",LocalDate.parse("2028-01-01")));
+        assertThat(request("GET","/api/trips/"+copy.id()+"/expenses",null).body()).contains("\"totalElements\":0","\"currency\":\"USD\"");
+        assertThat(requestAs(viewer,"DELETE",path+"/expenses/"+id,null).statusCode()).isEqualTo(204);
+        request("POST",path+"/expenses",expenseJson("2","USD"));
+        request("DELETE",path,null);
+        assertThat(jdbc.queryForObject("select count(*) from traveldna.expenses where trip_id=?",Integer.class,trip)).isZero();
     }
 
     private String groupJoinJson(String code, String name) {

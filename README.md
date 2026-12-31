@@ -333,3 +333,8 @@ All writes require owner/editor access and share the parent-trip lock with role 
 Restart backend to apply V12/V13 before using the updated client. Roles and checklist have not been manually tested; manual testing is deferred at the developer's request. Do not treat automated checks as manual sign-off.
 
 JDK 25 verification: `./mvnw.cmd "-Dtest=TravelDnaApplicationTests#checklist*+groupRole*+websocket*+startsWithPostgresAndAppliesMigrations" verify` passed all 13 selected tests. Includes CRUD, paginated DTO projection, validation, reader/editor access, item trip scoping, copy/reset/cascade, concurrent text/completion changes, rollback and committed live delivery.
+
+## Trip expenses
+
+V14 adds trips.expense_currency (EUR default) and indexed expenses. GET/POST /api/trips/{id}/expenses, PUT/DELETE .../{expenseId}, PUT .../currency. Page totals and per-category sums cover the entire trip and share a repeatable-read snapshot. Amounts use BigDecimal/NUMERIC(15,3) and decimal strings on the wire, with currency-specific fractional precision (0–3), positive values and at most 12 integer digits. No exchange conversion or splitting. Currency may change only while there are no expenses; write requests carry the expected currency to reject concurrent changes. Owner/editor writes use the parent lock, readers only view. Existing live invalidations refresh the UI. Copies retain currency but start with no expenses; deletion cascades expenses. No new dependency/version.
+Verification: JDK25 `./mvnw.cmd "-Dtest=TravelDnaApplicationTests#expenses*+startsWithPostgresAndAppliesMigrations" verify` passed 3 tests. Manual testing pending. Restart backend for V14 when testing resumes.

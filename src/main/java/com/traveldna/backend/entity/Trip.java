@@ -34,6 +34,11 @@ public class Trip {
     @Column(name = "end_date", nullable = false)
     private LocalDate endDate;
 
+    @Column(name = "expense_currency", nullable = false, length = 3)
+    private String expenseCurrency = "EUR";
+
+    public void changeExpenseCurrency(String currency) { this.expenseCurrency = currency; }
+
     public Trip(UUID ownerId, String name, LocalDate startDate, LocalDate endDate) {
         this.ownerId = Objects.requireNonNull(ownerId);
         this.name = name;
