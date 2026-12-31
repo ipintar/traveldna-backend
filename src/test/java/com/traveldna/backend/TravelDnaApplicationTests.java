@@ -1764,6 +1764,24 @@ class TravelDnaApplicationTests {
         assertThat(jdbc.queryForObject("select count(*) from traveldna.expenses where trip_id=?",Integer.class,trip)).isZero();
     }
 
+    @Test
+    void snapshotRequiresCurrentAccessAndReturnsOrderedCompletePlanWithBoundedSize() throws Exception {
+        var trip=activityTrip(); var path="/api/trips/"+trip;
+        request("POST",path+"/activities",activityJson("2027-05-15","Later","10:00","Notes"));
+        request("POST",path+"/activities",activityJson("2027-05-14","First","09:00",""));
+        var token=TestAuthConfiguration.token(TestAuthConfiguration.OTHER);
+        assertThat(requestAs(token,"GET",path+"/snapshot",null).statusCode()).isEqualTo(404);
+        requestAs(token,"POST","/api/trip-invitations/accept",groupJoinJson(sharingCode(trip),"Ana"));
+        var result=JsonMapper.builder().build().readTree(requestAs(token,"GET",path+"/snapshot",null).body());
+        assertThat(result.get("activities").size()).isEqualTo(2);
+        assertThat(result.get("activities").get(0).get("name").asString()).isEqualTo("First");
+        assertThat(result.get("trip").get("access").asString()).isEqualTo("VIEWER");
+        jdbc.update("insert into traveldna.activities(id,trip_id,activity_date,name,start_time) select gen_random_uuid(),?,date '2027-05-14','Bulk',time '09:00' from generate_series(1,499)",trip);
+        assertThat(request("GET",path+"/snapshot",null).statusCode()).isEqualTo(409);
+        request("DELETE",path+"/sharing",null);
+        assertThat(requestAs(token,"GET",path+"/snapshot",null).statusCode()).isEqualTo(404);
+    }
+
     private String groupJoinJson(String code, String name) {
         return "{\"code\":\"%s\",\"displayName\":\"%s\"}".formatted(code, name);
     }

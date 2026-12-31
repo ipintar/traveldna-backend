@@ -24,6 +24,8 @@ public interface ActivityRepository extends JpaRepository<TripActivity, UUID> {
     @Query("delete from TripActivity a where a.tripId = :tripId")
     int deleteAllForTrip(@Param("tripId") UUID tripId);
 
+    Slice<TripActivity> findByTripId(UUID tripId, Pageable pageable);
+
     boolean existsByTripIdAndDateBefore(UUID tripId, LocalDate date);
     boolean existsByTripIdAndDateAfter(UUID tripId, LocalDate date);
     boolean existsByIdAndTripId(UUID id, UUID tripId);
