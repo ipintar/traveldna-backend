@@ -7,6 +7,8 @@ import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.Collection;
 import java.util.List;
+import java.util.Map;
+import java.util.stream.Collectors;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
@@ -63,12 +65,12 @@ public class TripSharingRepository {
 
     public List<TripMemberResponse> members(UUID tripId, UUID currentUser, int limit, long offset) {
         return jdbc.sql("""
-                select user_id, display_name from traveldna.trip_members where trip_id = :trip
+                select user_id, display_name, role from traveldna.trip_members where trip_id = :trip
                 order by joined_at, user_id limit :limit offset :offset
                 """).param("trip", tripId).param("limit", limit).param("offset", offset)
                 .query((row, index) -> {
                     var id = row.getObject("user_id", UUID.class);
-                    return new TripMemberResponse(id, row.getString("display_name"), TripRole.VIEWER, id.equals(currentUser));
+                    return new TripMemberResponse(id, row.getString("display_name"), TripRole.valueOf(row.getString("role")), id.equals(currentUser));
                 }).list();
     }
 
@@ -78,9 +80,9 @@ public class TripSharingRepository {
     }
 
     public Optional<TripMemberResponse> member(UUID tripId, UUID userId) {
-        return jdbc.sql("select display_name from traveldna.trip_members where trip_id = :trip and user_id = :user")
+        return jdbc.sql("select display_name, role from traveldna.trip_members where trip_id = :trip and user_id = :user")
                 .param("trip", tripId).param("user", userId)
-                .query((row, index) -> new TripMemberResponse(userId, row.getString("display_name"), TripRole.VIEWER, true)).optional();
+                .query((row, index) -> new TripMemberResponse(userId, row.getString("display_name"), TripRole.valueOf(row.getString("role")), true)).optional();
     }
 
     public void removeMember(UUID tripId, UUID userId, boolean block) {
@@ -93,6 +95,19 @@ public class TripSharingRepository {
     public void rename(UUID tripId, UUID userId, String name) {
         jdbc.sql("update traveldna.trip_members set display_name = :name where trip_id = :trip and user_id = :user")
                 .param("trip", tripId).param("user", userId).param("name", name).update();
+    }
+
+    public Map<UUID, TripRole> roles(Collection<UUID> tripIds, UUID userId) {
+        if (tripIds.isEmpty()) return Map.of();
+        return jdbc.sql("select trip_id, role from traveldna.trip_members where user_id = :user and trip_id in (:trips)")
+                .param("user", userId).param("trips", tripIds)
+                .query((row, index) -> Map.entry(row.getObject("trip_id", UUID.class), TripRole.valueOf(row.getString("role"))))
+                .list().stream().collect(Collectors.toMap(Map.Entry::getKey, Map.Entry::getValue));
+    }
+
+    public void updateRole(UUID tripId, UUID userId, TripRole role) {
+        jdbc.sql("update traveldna.trip_members set role = :role where trip_id = :trip and user_id = :user")
+                .param("role", role.name()).param("trip", tripId).param("user", userId).update();
     }
 
     public void stopSharing(UUID tripId) {

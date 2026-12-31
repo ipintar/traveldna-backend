@@ -1,3 +1,3 @@
 package com.traveldna.backend.model;
 
-public enum TripRole { OWNER, VIEWER }
+public enum TripRole { OWNER, EDITOR, VIEWER }

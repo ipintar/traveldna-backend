@@ -1,6 +1,8 @@
 package com.traveldna.backend;
 
 import com.traveldna.backend.model.ActivityCategory;
+import com.traveldna.backend.model.ChecklistItemRequest;
+import com.traveldna.backend.service.ChecklistService;
 import com.traveldna.backend.model.CreateActivityRequest;
 import com.traveldna.backend.model.CreateTripRequest;
 import com.traveldna.backend.model.DuplicateTripRequest;
@@ -83,6 +85,9 @@ class TravelDnaApplicationTests {
 
     @Autowired
     private NotificationRetentionService notificationRetention;
+
+    @Autowired
+    private ChecklistService checklistService;
 
     @BeforeEach
     void clearTrips() {
@@ -257,7 +262,7 @@ class TravelDnaApplicationTests {
         assertThat(jdbc.queryForObject(
                 "select count(*) from information_schema.schemata where schema_name = 'traveldna'",
                 Integer.class)).isEqualTo(1);
-        assertThat(flyway.info().current().getVersion().getVersion()).isEqualTo("11");
+        assertThat(flyway.info().current().getVersion().getVersion()).isEqualTo("13");
         assertThat(flyway.info().pending()).isEmpty();
         assertThat(flyway.migrate().migrationsExecuted).isZero();
     }
@@ -1533,6 +1538,178 @@ class TravelDnaApplicationTests {
         assertThat(jdbc.queryForObject("select count(*) from traveldna.trip_member_blocks", Integer.class)).isEqualTo(1);
         request("DELETE", path, null);
         assertThat(jdbc.queryForObject("select count(*) from traveldna.trip_member_blocks", Integer.class)).isZero();
+    }
+
+    @Test
+    void groupRolesAllowEditorsToChangePlanButReserveAdministrationForOwner() throws Exception {
+        var trip = activityTrip();
+        var path = "/api/trips/" + trip;
+        var editor = TestAuthConfiguration.token(TestAuthConfiguration.OTHER);
+        var code = sharingCode(trip);
+        requestAs(editor, "POST", "/api/trip-invitations/accept", groupJoinJson(code, "Ana"));
+        var rolePath = path + "/members/" + TestAuthConfiguration.OTHER + "/role";
+        assertThat(requestAs(editor, "POST", path + "/activities", activityJson("2027-05-14", "No", "09:00", "")).statusCode()).isEqualTo(404);
+        try (var socket = openSocket(trip, editor)) {
+            socket.changed();
+            assertThat(request("PUT", rolePath, "{\"role\":\"EDITOR\"}").statusCode()).isEqualTo(204);
+            socket.changed();
+            assertThat(requestAs(editor, "GET", path, null).body()).contains("\"access\":\"EDITOR\"");
+            assertThat(requestAs(editor, "GET", "/api/trips?scope=SHARED", null).body()).contains("\"access\":\"EDITOR\"");
+            assertThat(requestAs(editor, "POST", "/api/trip-invitations/accept", groupJoinJson(code, "Ignored")).body()).contains("\"access\":\"EDITOR\"");
+            var created = requestAs(editor, "POST", path + "/activities", activityJson("2027-05-14", "Editor activity", "09:00", ""));
+            assertThat(created.statusCode()).isEqualTo(201);
+            var id = JsonMapper.builder().build().readTree(created.body()).get("id").asString();
+            assertThat(requestAs(editor, "PUT", path + "/activities/" + id, activityJson("2027-05-15", "Moved", "10:00", "")).statusCode()).isEqualTo(200);
+            assertThat(requestAs(editor, "PUT", path, tripJson("Editor trip", "2027-05-14", "2027-05-17")).body()).contains("\"access\":\"EDITOR\"");
+            var first = locatedActivity(path + "/activities", "First", "09:00", "2027-05-14");
+            var next = locatedActivity(path + "/activities", "Next", "10:00", "2027-05-14");
+            assertThat(requestAs(editor, "PUT", path + "/activities/" + first + "/connection", connectionJson(next, "BUS")).statusCode()).isEqualTo(204);
+            assertThat(requestAs(editor, "DELETE", path + "/activities/" + id, null).statusCode()).isEqualTo(204);
+            assertThat(request("GET", "/api/notifications/unread-count", null).body()).doesNotContain("\"unreadCount\":0");
+            assertThat(requestAs(editor, "PUT", rolePath, "{\"role\":\"VIEWER\"}").statusCode()).isEqualTo(404);
+            assertThat(requestAs(editor, "DELETE", path, null).statusCode()).isEqualTo(404);
+            assertThat(requestAs(editor, "POST", path + "/duplicate", duplicateTripJson("No", "2028-01-01")).statusCode()).isEqualTo(404);
+            assertThat(requestAs(editor, "POST", path + "/invitation", null).statusCode()).isEqualTo(404);
+            assertThat(requestAs(editor, "DELETE", path + "/sharing", null).statusCode()).isEqualTo(404);
+            assertThat(requestAs(editor, "DELETE", path + "/members/" + TestAuthConfiguration.USER, null).statusCode()).isEqualTo(404);
+            assertThat(request("PUT", rolePath, "{\"role\":\"VIEWER\"}").statusCode()).isEqualTo(204);
+            assertThat(requestAs(editor, "PUT", path, tripJson("Denied", "2027-05-14", "2027-05-17")).statusCode()).isEqualTo(404);
+            assertThat(requestAs(editor, "PUT", path + "/activities/" + first + "/connection", connectionJson(next, "WALK")).statusCode()).isEqualTo(404);
+            assertThat(requestAs(editor, "GET", path, null).body()).contains("\"access\":\"VIEWER\"");
+        }
+    }
+
+    @Test
+    void groupRoleChangesRejectOwnershipInvalidRolesAndNonmembers() throws Exception {
+        var trip = activityTrip();
+        var path = "/api/trips/" + trip + "/members/";
+        var member = TestAuthConfiguration.OTHER;
+        var token = TestAuthConfiguration.token(member);
+        requestAs(token, "POST", "/api/trip-invitations/accept", groupJoinJson(sharingCode(trip), "Ana"));
+        for (var body : new String[]{"{}", "{\"role\":null}", "{\"role\":\"OWNER\"}", "{\"role\":\"ADMIN\"}"})
+            assertThat(request("PUT", path + member + "/role", body).statusCode()).isEqualTo(400);
+        assertThat(request("PUT", path + TestAuthConfiguration.USER + "/role", "{\"role\":\"EDITOR\"}").statusCode()).isEqualTo(400);
+        assertThat(request("PUT", path + UUID.randomUUID() + "/role", "{\"role\":\"EDITOR\"}").statusCode()).isEqualTo(404);
+        assertThat(request("GET", "/api/trips/" + trip + "/group", null).body()).contains("\"role\":\"VIEWER\"");
+        assertThat(request("PUT", path + member + "/role", "{\"role\":\"EDITOR\"}").statusCode()).isEqualTo(204);
+        assertThat(requestAs(token, "PUT", "/api/trips/" + trip + "/members/me", "{\"displayName\":\"New name\"}").statusCode()).isEqualTo(204);
+        assertThat(request("GET", "/api/trips/" + trip + "/group", null).body()).contains("\"role\":\"EDITOR\"", "New name");
+        assertThat(requestAs(token, "DELETE", "/api/trips/" + trip + "/members/me", null).statusCode()).isEqualTo(204);
+    }
+
+    @Test
+    void groupRoleDowngradeWinsAgainstAWriteWaitingForParentLock() throws Exception {
+        var trip = activityTrip();
+        var token = TestAuthConfiguration.token(TestAuthConfiguration.OTHER);
+        var path = "/api/trips/" + trip;
+        requestAs(token, "POST", "/api/trip-invitations/accept", groupJoinJson(sharingCode(trip), "Ana"));
+        request("PUT", path + "/members/" + TestAuthConfiguration.OTHER + "/role", "{\"role\":\"EDITOR\"}");
+        var pending = new AtomicReference<Future<HttpResponse<String>>>();
+        try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            new TransactionTemplate(transactionManager).executeWithoutResult(status -> {
+                jdbc.queryForObject("select id from traveldna.trips where id = ? for update", UUID.class, trip);
+                pending.set(executor.submit(() -> requestAs(token, "POST", path + "/activities", activityJson("2027-05-14", "Denied", "09:00", ""))));
+                awaitTripLockWait();
+                jdbc.update("update traveldna.trip_members set role = 'VIEWER' where trip_id = ? and user_id = ?", trip, TestAuthConfiguration.OTHER);
+            });
+            assertThat(pending.get().get(10, TimeUnit.SECONDS).statusCode()).isEqualTo(404);
+        }
+        assertThat(jdbc.queryForObject("select count(*) from traveldna.activities where trip_id = ?", Integer.class, trip)).isZero();
+    }
+
+    @Test
+    void checklistCrudPaginationAndValidationKeepCompletionIndependentFromText() throws Exception {
+        var trip = activityTrip();
+        var path = "/api/trips/" + trip + "/checklist";
+        var created = request("POST", path, "{\"text\":\"  Passport  \"}");
+        assertThat(created.statusCode()).isEqualTo(201);
+        var id = JsonMapper.builder().build().readTree(created.body()).get("id").asString();
+        assertThat(created.body()).contains("\"text\":\"Passport\"", "\"completed\":false");
+        assertThat(request("PUT", path + "/" + id + "/completion", "{\"completed\":true}").body()).contains("\"completed\":true");
+        assertThat(request("PUT", path + "/" + id, "{\"text\":\"Documents\"}").body()).contains("Documents", "\"completed\":true");
+        assertThat(request("PUT", path + "/" + id + "/completion", "{\"completed\":false}").body()).contains("Documents", "\"completed\":false");
+        for (var body : new String[]{"{}", "{\"text\":null}", "{\"text\":\"   \"}", "{\"text\":\"\\n\"}", "{\"text\":\"" + "x".repeat(201) + "\"}"})
+            assertThat(request("POST", path, body).statusCode()).isEqualTo(400);
+        assertThat(request("PUT", path + "/" + id + "/completion", "{}").statusCode()).isEqualTo(400);
+        assertThat(request("PUT", path + "/" + id + "/completion", "{\"completed\":null}").statusCode()).isEqualTo(400);
+        jdbc.update("insert into traveldna.checklist_items(id,trip_id,text) select gen_random_uuid(), ?, 'Item ' || n from generate_series(1,21) n", trip);
+        var page = JsonMapper.builder().build().readTree(request("GET", path + "?size=20", null).body());
+        assertThat(page.get("items").size()).isEqualTo(20);
+        assertThat(page.get("totalElements").asLong()).isEqualTo(22);
+        assertThat(page.get("totalPages").asInt()).isEqualTo(2);
+        assertThat(page.get("hasNext").asBoolean()).isTrue();
+        assertThat(JsonMapper.builder().build().readTree(request("GET", path + "?page=1&size=20", null).body()).get("items").size()).isEqualTo(2);
+        assertThat(request("GET", path + "?page=2147483647&size=100", null).statusCode()).isEqualTo(400);
+        assertThat(request("DELETE", path + "/" + id, null).statusCode()).isEqualTo(204);
+        assertThat(request("PUT", path + "/" + id, "{\"text\":\"Gone\"}").statusCode()).isEqualTo(404);
+    }
+
+    @Test
+    void checklistPermissionsScopeItemsAndAllowEditorsButNotReaders() throws Exception {
+        var trip = activityTrip();
+        var path = "/api/trips/" + trip + "/checklist";
+        var token = TestAuthConfiguration.token(TestAuthConfiguration.OTHER);
+        var created = request("POST", path, "{\"text\":\"Insurance\"}");
+        var id = JsonMapper.builder().build().readTree(created.body()).get("id").asString();
+        assertThat(requestAs(null, "GET", path, null).statusCode()).isEqualTo(401);
+        assertThat(requestAs(token, "GET", path, null).statusCode()).isEqualTo(404);
+        requestAs(token, "POST", "/api/trip-invitations/accept", groupJoinJson(sharingCode(trip), "Ana"));
+        assertThat(requestAs(token, "GET", path, null).body()).contains("Insurance");
+        assertThat(requestAs(token, "POST", path, "{\"text\":\"No\"}").statusCode()).isEqualTo(404);
+        assertThat(requestAs(token, "PUT", path + "/" + id, "{\"text\":\"No\"}").statusCode()).isEqualTo(404);
+        assertThat(requestAs(token, "PUT", path + "/" + id + "/completion", "{\"completed\":true}").statusCode()).isEqualTo(404);
+        assertThat(requestAs(token, "DELETE", path + "/" + id, null).statusCode()).isEqualTo(404);
+        var foreign = activityTrip();
+        assertThat(request("PUT", "/api/trips/" + foreign + "/checklist/" + id, "{\"text\":\"No\"}").statusCode()).isEqualTo(404);
+        assertThat(request("DELETE", "/api/trips/" + foreign + "/checklist/" + id, null).statusCode()).isEqualTo(404);
+        request("PUT", "/api/trips/" + trip + "/members/" + TestAuthConfiguration.OTHER + "/role", "{\"role\":\"EDITOR\"}");
+        assertThat(requestAs(token, "POST", path, "{\"text\":\"Tickets\"}").statusCode()).isEqualTo(201);
+        assertThat(requestAs(token, "PUT", path + "/" + id, "{\"text\":\"Updated\"}").statusCode()).isEqualTo(200);
+        assertThat(requestAs(token, "PUT", path + "/" + id + "/completion", "{\"completed\":true}").statusCode()).isEqualTo(200);
+        assertThat(requestAs(token, "DELETE", path + "/" + id, null).statusCode()).isEqualTo(204);
+        request("DELETE", "/api/trips/" + trip + "/members/" + TestAuthConfiguration.OTHER, null);
+        assertThat(requestAs(token, "GET", path, null).statusCode()).isEqualTo(404);
+    }
+
+    @Test
+    void checklistCopyResetsChecksAndTripDeletionCascadesWithoutAffectingSource() throws Exception {
+        var trip = activityTrip();
+        var item = checklistService.create(trip, new ChecklistItemRequest("Pack bag"));
+        checklistService.complete(trip, item.id(), true);
+        var copy = tripService.duplicate(trip, new DuplicateTripRequest("Copy", LocalDate.parse("2028-01-01")));
+        var page = JsonMapper.builder().build().readTree(request("GET", "/api/trips/" + copy.id() + "/checklist", null).body());
+        assertThat(page.get("items").size()).isEqualTo(1);
+        assertThat(page.get("items").get(0).get("id").asString()).isNotEqualTo(item.id().toString());
+        assertThat(page.get("items").get(0).get("completed").asBoolean()).isFalse();
+        assertThat(page.get("items").get(0).get("text").asString()).isEqualTo("Pack bag");
+        request("DELETE", "/api/trips/" + copy.id(), null);
+        assertThat(jdbc.queryForObject("select count(*) from traveldna.checklist_items where trip_id = ?", Integer.class, copy.id())).isZero();
+        assertThat(jdbc.queryForObject("select completed from traveldna.checklist_items where id = ?", Boolean.class, item.id())).isTrue();
+    }
+
+    @Test
+    void checklistSendsOnlyCommittedChangesAndConcurrentRenameKeepsCheckMark() throws Exception {
+        var trip = activityTrip();
+        var path = "/api/trips/" + trip + "/checklist";
+        try (var socket = openSocket(trip, TestAuthConfiguration.token(TestAuthConfiguration.USER))) {
+            socket.changed();
+            new TransactionTemplate(transactionManager).executeWithoutResult(status -> {
+                checklistService.create(trip, new ChecklistItemRequest("Rollback"));
+                assertThat(socket.messages).isEmpty();
+                status.setRollbackOnly();
+            });
+            assertThat(socket.messages.poll(300, TimeUnit.MILLISECONDS)).isNull();
+            var item = checklistService.create(trip, new ChecklistItemRequest("Passport"));
+            socket.changed();
+            try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+                var rename = executor.submit(() -> request("PUT", path + "/" + item.id(), "{\"text\":\"Documents\"}"));
+                var check = executor.submit(() -> request("PUT", path + "/" + item.id() + "/completion", "{\"completed\":true}"));
+                assertThat(rename.get(10, TimeUnit.SECONDS).statusCode()).isEqualTo(200);
+                assertThat(check.get(10, TimeUnit.SECONDS).statusCode()).isEqualTo(200);
+            }
+            var result = request("GET", path, null);
+            assertThat(result.body()).contains("Documents", "\"completed\":true").doesNotContain("Rollback");
+        }
     }
 
     private String groupJoinJson(String code, String name) {

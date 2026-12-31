@@ -41,5 +41,10 @@ public class TripDuplicationRepository {
                 join copied ct on ct.id = t.new_id
                 """)
                 .param("sourceId", sourceId).param("targetId", targetId).param("dayShift", dayShift).update();
+        jdbc.sql("""
+                insert into traveldna.checklist_items(id, trip_id, text, completed, created_at)
+                select gen_random_uuid(), :targetId, text, false, created_at
+                from traveldna.checklist_items where trip_id = :sourceId
+                """).param("sourceId", sourceId).param("targetId", targetId).update();
     }
 }

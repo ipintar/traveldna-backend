@@ -73,7 +73,7 @@ public class ActivityService {
 
     @Transactional
     public void delete(UUID tripId, UUID activityId) {
-        access.requireOwnerForUpdate(tripId);
+        access.requireEditableForUpdate(tripId);
         var activity = requireActivity(tripId, activityId);
         notifications.record(tripId, null, activity.getDate(), "Activity deleted",
                 "“" + activity.getName() + "” removed from " + activity.getDate() + " at " + activity.getStartTime() + ".");
@@ -142,7 +142,7 @@ public class ActivityService {
     }
 
     private void requireTripDay(UUID tripId, LocalDate date, boolean lockForWrite) {
-        var trip = lockForWrite ? access.requireOwnerForUpdate(tripId) : access.requireReadable(tripId);
+        var trip = lockForWrite ? access.requireEditableForUpdate(tripId) : access.requireReadable(tripId);
         if (date.isBefore(trip.getStartDate()) || date.isAfter(trip.getEndDate())) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Activity date must be within the trip");
         }

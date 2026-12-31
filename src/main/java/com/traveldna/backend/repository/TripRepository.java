@@ -19,6 +19,13 @@ public interface TripRepository extends JpaRepository<Trip, UUID> {
     Page<Trip> findByOwnerId(UUID ownerId, Pageable pageable);
 
     @Query(value = """
+            select exists(select 1 from traveldna.trips t
+                where t.id = :id and (t.owner_id = :userId or exists (
+                    select 1 from traveldna.trip_members m where m.trip_id = t.id and m.user_id = :userId)))
+            """, nativeQuery = true)
+    boolean existsReadable(@Param("id") UUID id, @Param("userId") UUID userId);
+
+    @Query(value = """
             select t.* from traveldna.trips t
             where t.id = :id and (t.owner_id = :userId or exists (
                 select 1 from traveldna.trip_members m where m.trip_id = t.id and m.user_id = :userId))
@@ -37,7 +44,7 @@ public interface TripRepository extends JpaRepository<Trip, UUID> {
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("select t from Trip t where t.id = :id and t.ownerId = :ownerId")
     Optional<Trip> findOwnedForUpdate(@Param("id") UUID id, @Param("ownerId") UUID ownerId);
-    // Invitation acceptance takes this lock only after resolving a code; owner writes use findOwnedForUpdate.
+    // Membership changes and plan writes share this parent lock.
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("select t from Trip t where t.id = :id")
     Optional<Trip> findForUpdate(@Param("id") UUID id);

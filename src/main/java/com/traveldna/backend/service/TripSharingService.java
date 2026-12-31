@@ -7,6 +7,7 @@ import com.traveldna.backend.model.TripRole;
 import com.traveldna.backend.model.TripGroupPage;
 import com.traveldna.backend.model.TripMemberResponse;
 import com.traveldna.backend.model.MemberNameRequest;
+import com.traveldna.backend.model.MemberRoleRequest;
 import com.traveldna.backend.model.TripChanged;
 import org.springframework.context.ApplicationEventPublisher;
 import com.traveldna.backend.entity.Trip;
@@ -65,7 +66,7 @@ public class TripSharingService {
                     ? "Traveler " + current.toString().substring(0, 8) : request.displayName());
             events.publishEvent(new TripChanged(trip.getId()));
         }
-        return TripResponse.from(trip, TripRole.VIEWER);
+        return TripResponse.from(trip, access.role(trip));
     }
 
     @Transactional(readOnly = true)
@@ -87,19 +88,30 @@ public class TripSharingService {
         events.publishEvent(new TripChanged(id, true));
     }
 
+    public void changeRole(UUID id, UUID memberId, MemberRoleRequest request) {
+        var trip = access.requireOwnerForUpdate(id);
+        if (request.role() == TripRole.OWNER || memberId.equals(trip.getOwnerId()))
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Ownership cannot be changed here");
+        var member = sharing.member(id, memberId).orElseThrow(
+                () -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Member not found"));
+        if (member.role() == request.role()) return;
+        sharing.updateRole(id, memberId, request.role());
+        events.publishEvent(new TripChanged(id, true));
+    }
+
     public void leave(UUID id) {
-        requireViewerForUpdate(id);
+        requireMemberForUpdate(id);
         sharing.removeMember(id, user.id(), false);
         events.publishEvent(new TripChanged(id, true));
     }
 
     public void rename(UUID id, MemberNameRequest request) {
-        requireViewerForUpdate(id);
+        requireMemberForUpdate(id);
         sharing.rename(id, user.id(), request.displayName());
         events.publishEvent(new TripChanged(id));
     }
 
-    private Trip requireViewerForUpdate(UUID id) {
+    private Trip requireMemberForUpdate(UUID id) {
         access.requireReadable(id);
         var trip = trips.findForUpdate(id).orElseThrow(this::unavailable);
         if (user.id().equals(trip.getOwnerId())) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "The owner manages the trip");

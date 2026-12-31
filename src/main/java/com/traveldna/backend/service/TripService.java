@@ -2,6 +2,8 @@ package com.traveldna.backend.service;
 
 import com.traveldna.backend.entity.Trip;
 import com.traveldna.backend.repository.TripRepository;
+import com.traveldna.backend.repository.TripSharingRepository;
+import java.util.Map;
 import com.traveldna.backend.repository.ActivityRepository;
 import com.traveldna.backend.model.TripResponse;
 import com.traveldna.backend.model.CreateTripRequest;
@@ -41,6 +43,7 @@ public class TripService {
     private final CurrentUser user;
     private final TripDuplicationRepository duplication;
     private final NotificationService notifications;
+    private final TripSharingRepository sharing;
 
     @Transactional
     public TripResponse create(CreateTripRequest request) {
@@ -66,7 +69,7 @@ public class TripService {
 
     @Transactional
     public TripResponse update(UUID id, CreateTripRequest request) {
-        var trip = access.requireOwnerForUpdate(id);
+        var trip = access.requireEditableForUpdate(id);
         if ((!trip.getStartDate().equals(request.startDate()) || !trip.getEndDate().equals(request.endDate()))
                 && (activities.existsByTripIdAndDateBefore(id, request.startDate())
                     || activities.existsByTripIdAndDateAfter(id, request.endDate()))) {
@@ -77,7 +80,7 @@ public class TripService {
         trip.update(request.name(), request.startDate(), request.endDate());
         notifications.tripUpdated(id, before, TripResponse.from(trip));
         events.publishEvent(new TripChanged(id));
-        return TripResponse.from(trip);
+        return TripResponse.from(trip, access.role(trip));
     }
 
     public TripPage findAll(Pageable pageable, TripScope scope) {
@@ -86,8 +89,10 @@ public class TripService {
                 ? repository.findShared(user.id(), PageRequest.of(pageable.getPageNumber(), pageable.getPageSize()))
                 : repository.findByOwnerId(user.id(), PageRequest.of(
                     pageable.getPageNumber(), pageable.getPageSize(), Sort.by("startDate", "name", "id")));
-        var role = scope == TripScope.SHARED ? TripRole.VIEWER : TripRole.OWNER;
-        return new TripPage(page.stream().map(trip -> TripResponse.from(trip, role)).toList(),
+        var roles = scope == TripScope.SHARED ? sharing.roles(page.stream().map(Trip::getId).toList(), user.id())
+                : Map.<UUID, TripRole>of();
+        return new TripPage(page.stream().filter(trip -> scope != TripScope.SHARED || roles.containsKey(trip.getId()))
+                .map(trip -> TripResponse.from(trip, roles.getOrDefault(trip.getId(), TripRole.OWNER))).toList(),
                 page.getNumber(), page.getSize(), page.hasNext(), page.getTotalElements(), page.getTotalPages());
     }
     @Transactional
@@ -100,6 +105,6 @@ public class TripService {
 
     public Optional<TripResponse> findById(UUID id) {
         return repository.findReadable(id, user.id()).map(trip -> TripResponse.from(trip,
-                user.id().equals(trip.getOwnerId()) ? TripRole.OWNER : TripRole.VIEWER));
+                access.role(trip)));
     }
 }

@@ -33,7 +33,7 @@ public class ActivityConnectionService {
     @Transactional
     public void update(UUID tripId, UUID sourceId, ActivityConnectionRequest request) {
         // The same parent lock serializes schedule changes, deletion and connection validation.
-        access.requireOwnerForUpdate(tripId);
+        access.requireEditableForUpdate(tripId);
         var source = activities.findOneByIdAndTripId(sourceId, tripId).orElseThrow(
                 () -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Activity not found"));
         if (source.getPlaceId() == null) {

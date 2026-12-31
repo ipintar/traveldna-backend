@@ -5,6 +5,7 @@ import com.traveldna.backend.model.TripInvitationResponse;
 import com.traveldna.backend.model.TripResponse;
 import com.traveldna.backend.model.TripGroupPage;
 import com.traveldna.backend.model.MemberNameRequest;
+import com.traveldna.backend.model.MemberRoleRequest;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.web.PageableDefault;
 import com.traveldna.backend.service.TripSharingService;
@@ -40,6 +41,12 @@ public class TripSharingController {
     @PutMapping("/api/trips/{id}/members/me")
     @ResponseStatus(HttpStatus.NO_CONTENT)
     void rename(@PathVariable UUID id, @Valid @RequestBody MemberNameRequest request) { service.rename(id, request); }
+
+    @PutMapping("/api/trips/{id}/members/{memberId}/role")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    void role(@PathVariable UUID id, @PathVariable UUID memberId, @Valid @RequestBody MemberRoleRequest request) {
+        service.changeRole(id, memberId, request);
+    }
 
     @DeleteMapping("/api/trips/{id}/members/{memberId}")
     @ResponseStatus(HttpStatus.NO_CONTENT)
