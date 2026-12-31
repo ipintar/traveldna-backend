@@ -1,6 +1,10 @@
 package com.traveldna.backend;
 
 import com.traveldna.backend.model.ActivityCategory;
+import com.traveldna.backend.service.AttachmentService;
+import org.springframework.mock.web.MockMultipartFile;
+import org.springframework.web.server.ResponseStatusException;
+import java.nio.charset.StandardCharsets;
 import com.traveldna.backend.model.ChecklistItemRequest;
 import com.traveldna.backend.service.ChecklistService;
 import com.traveldna.backend.model.CreateActivityRequest;
@@ -89,6 +93,9 @@ class TravelDnaApplicationTests {
 
     @Autowired
     private ChecklistService checklistService;
+
+    @Autowired
+    private AttachmentService attachmentService;
 
     @BeforeEach
     void clearTrips() {
@@ -263,7 +270,7 @@ class TravelDnaApplicationTests {
         assertThat(jdbc.queryForObject(
                 "select count(*) from information_schema.schemata where schema_name = 'traveldna'",
                 Integer.class)).isEqualTo(1);
-        assertThat(flyway.info().current().getVersion().getVersion()).isEqualTo("14");
+        assertThat(flyway.info().current().getVersion().getVersion()).isEqualTo("15");
         assertThat(flyway.info().pending()).isEmpty();
         assertThat(flyway.migrate().migrationsExecuted).isZero();
     }
@@ -1780,6 +1787,72 @@ class TravelDnaApplicationTests {
         assertThat(request("GET",path+"/snapshot",null).statusCode()).isEqualTo(409);
         request("DELETE",path+"/sharing",null);
         assertThat(requestAs(token,"GET",path+"/snapshot",null).statusCode()).isEqualTo(404);
+    }
+
+    private HttpResponse<String> uploadFile(String token,String path,String filename,byte[] bytes) throws Exception {
+        String boundary="TravelDnaTestBoundary";
+        var start=("--"+boundary+"\r\nContent-Disposition: form-data; name=\"file\"; filename=\""+filename+"\"\r\nContent-Type: application/octet-stream\r\n\r\n").getBytes(StandardCharsets.UTF_8);
+        var end=("\r\n--"+boundary+"--\r\n").getBytes(StandardCharsets.UTF_8);
+        var body=new byte[start.length+bytes.length+end.length];
+        System.arraycopy(start,0,body,0,start.length); System.arraycopy(bytes,0,body,start.length,bytes.length); System.arraycopy(end,0,body,start.length+bytes.length,end.length);
+        try(var client=HttpClient.newHttpClient()) {
+            return client.send(HttpRequest.newBuilder(URI.create("http://localhost:"+port+path)).header("Authorization","Bearer "+token)
+                .header("Content-Type","multipart/form-data; boundary="+boundary).POST(HttpRequest.BodyPublishers.ofByteArray(body)).build(),HttpResponse.BodyHandlers.ofString());
+        }
+    }
+
+    @Test
+    void attachmentsArePrivateBoundedFilesWithSeparateMetadataAndSafeDownload() throws Exception {
+        var trip=activityTrip(); var root="/api/trips/"+trip; var activity=createActivity(root+"/activities");
+        var path=root+"/activities/"+activity+"/attachments";
+        var owner=TestAuthConfiguration.token(TestAuthConfiguration.USER); var viewer=TestAuthConfiguration.token(TestAuthConfiguration.OTHER);
+        var bytes="%PDF-1.4 test content".getBytes(StandardCharsets.UTF_8);
+        var created=uploadFile(owner,path,"../ticket.pdf",bytes);
+        assertThat(created.statusCode()).isEqualTo(201);
+        var id=JsonMapper.builder().build().readTree(created.body()).get("id").asString();
+        assertThat(created.body()).contains("ticket.pdf","application/pdf").doesNotContain("../","test content");
+        assertThat(requestAs(viewer,"GET",path,null).statusCode()).isEqualTo(404);
+        assertThat(requestAs(viewer,"GET",path+"/"+id+"/content",null).statusCode()).isEqualTo(404);
+        requestAs(viewer,"POST","/api/trip-invitations/accept",groupJoinJson(sharingCode(trip),"Ana"));
+        var download=requestAs(viewer,"GET",path+"/"+id+"/content",null);
+        assertThat(download.statusCode()).isEqualTo(200); assertThat(download.body()).isEqualTo(new String(bytes,StandardCharsets.UTF_8));
+        assertThat(download.headers().firstValue("Content-Type").orElse("")).isEqualTo("application/pdf");
+        assertThat(download.headers().firstValue("Cache-Control").orElse("")).contains("no-store");
+        assertThat(download.headers().firstValue("Content-Disposition").orElse("")).contains("attachment");
+        assertThat(uploadFile(viewer,path,"reader.pdf",bytes).statusCode()).isEqualTo(404);
+        assertThat(requestAs(viewer,"DELETE",path+"/"+id,null).statusCode()).isEqualTo(404);
+        request("PUT",root+"/members/"+TestAuthConfiguration.OTHER+"/role","{\"role\":\"EDITOR\"}");
+        assertThat(requestAs(viewer,"DELETE",path+"/"+id,null).statusCode()).isEqualTo(204);
+        assertThat(jdbc.queryForObject("select count(*) from traveldna.attachment_content",Integer.class)).isZero();
+        assertThat(uploadFile(viewer,path,"editor.pdf",bytes).statusCode()).isEqualTo(201);
+        var foreign=createActivity(root+"/activities");
+        assertThat(request("GET",root+"/activities/"+foreign+"/attachments/"+id+"/content",null).statusCode()).isEqualTo(404);
+        request("DELETE",root+"/activities/"+activity,null);
+        assertThat(jdbc.queryForObject("select count(*) from traveldna.attachment_content",Integer.class)).isZero();
+    }
+
+    @Test
+    void attachmentsRejectUnsupportedFilesEnforceQuotaAndRollbackContentWithMetadata() throws Exception {
+        var trip=activityTrip(); var root="/api/trips/"+trip; var activity=createActivity(root+"/activities");
+        var path=root+"/activities/"+activity+"/attachments"; var owner=TestAuthConfiguration.token(TestAuthConfiguration.USER);
+        assertThat(uploadFile(owner,path,"fake.pdf","<script>bad</script>".getBytes(StandardCharsets.UTF_8)).statusCode()).isEqualTo(400);
+        assertThatThrownBy(()->attachmentService.upload(trip,activity,new MockMultipartFile("file","large.pdf","application/pdf",new byte[5*1024*1024+1])))
+            .isInstanceOf(ResponseStatusException.class);
+        var file=new MockMultipartFile("file","ticket.pdf","application/pdf","%PDF-1.4 test".getBytes(StandardCharsets.UTF_8));
+        try(var socket=openSocket(trip,owner)) {
+            socket.changed();
+            new TransactionTemplate(transactionManager).executeWithoutResult(status->{ attachmentService.upload(trip,activity,file); status.setRollbackOnly(); });
+            assertThat(socket.messages.poll(300,TimeUnit.MILLISECONDS)).isNull();
+            assertThat(jdbc.queryForObject("select count(*) from traveldna.attachment_content",Integer.class)).isZero();
+            for(int n=0;n<10;n++) attachmentService.upload(trip,activity,file);
+            socket.changed();
+            assertThat(uploadFile(owner,path,"quota.pdf",file.getBytes()).statusCode()).isEqualTo(409);
+            assertThat(JsonMapper.builder().build().readTree(request("GET",path,null).body()).size()).isEqualTo(10);
+            var copy=tripService.duplicate(trip,new DuplicateTripRequest("Copy",LocalDate.parse("2028-01-01")));
+            assertThat(jdbc.queryForObject("select count(*) from traveldna.activity_attachments where trip_id=?",Integer.class,copy.id())).isZero();
+            request("DELETE",root,null);
+            assertThat(jdbc.queryForObject("select count(*) from traveldna.attachment_content",Integer.class)).isZero();
+        }
     }
 
     private String groupJoinJson(String code, String name) {
